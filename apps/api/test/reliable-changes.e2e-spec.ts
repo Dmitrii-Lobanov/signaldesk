@@ -108,6 +108,34 @@ describe('Reliable feedback changes (e2e)', () => {
 
     expect(events).toEqual([{ action: 'feedback.created' }]);
 
+    const processing = await database.query(
+      `SELECT j.id AS job_id, j.status, o.event_id, o.envelope, o.published_at
+   FROM feedback_processing_jobs j
+   LEFT JOIN processing_outbox o ON o.job_id = j.id
+   WHERE j.workspace_id = $1 AND j.feedback_id = $2`,
+      [workspaceId, first.body.id],
+    );
+
+    expect(processing).toHaveLength(1);
+    const [row] = processing;
+    expect(row.status).toBe('pending');
+    expect(row.event_id).toEqual(expect.any(String));
+    expect(row.published_at).toBeNull();
+    expect(row.envelope).toMatchObject({
+      eventId: row.event_id,
+      type: 'feedback.processing.requested',
+      schemaVersion: 1,
+      workspaceId,
+      causationId: null,
+      data: {
+        jobId: row.job_id,
+        feedbackId: first.body.id,
+        contentRevision: 1,
+        attempt: 1,
+        processorVersion: 'feedback-normalization-v1',
+      },
+    });
+
     await request(app.getHttpServer())
       .post(feedbackUrl)
       .set('Cookie', editorCookie)
@@ -137,6 +165,43 @@ describe('Reliable feedback changes (e2e)', () => {
       .set('Cookie', editorCookie)
       .send({ content: 'Stale overwrite', expectedVersion: 1 })
       .expect(409);
+
+    await request(app.getHttpServer())
+      .patch(url)
+      .set('Cookie', editorCookie)
+      .send({ content: `  ${changed}  `, expectedVersion: 2 })
+      .expect(200);
+
+    const jobs = await database.query(
+      `SELECT j.content_revision AS revision,
+              j.status,
+              f.content_revision AS current_revision,
+              o.envelope->'data'->>'contentRevision' AS event_revision,
+              o.envelope->'data'->>'jobId' = j.id::text AS matches_job
+       FROM feedback_processing_jobs j
+       JOIN feedback f ON f.workspace_id = j.workspace_id AND f.id = j.feedback_id
+       LEFT JOIN processing_outbox o ON o.job_id = j.id
+       WHERE j.workspace_id = $1 AND j.feedback_id = $2
+       ORDER BY j.content_revision`,
+      [workspaceId, feedbackId],
+    );
+
+    expect(jobs).toEqual([
+      {
+        revision: 1,
+        status: 'pending',
+        current_revision: 2,
+        event_revision: '1',
+        matches_job: true,
+      },
+      {
+        revision: 2,
+        status: 'pending',
+        current_revision: 2,
+        event_revision: '2',
+        matches_job: true,
+      },
+    ]);
 
     const detail = await request(app.getHttpServer())
       .get(url)

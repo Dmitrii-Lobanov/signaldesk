@@ -19,6 +19,7 @@ import { FeedbackResponseDto } from './dto/feedback-response.dto.js';
 import { Feedback } from './entity/feedback.entity.js';
 import { AuditEventResponseDto } from './dto/audit-event-response.dto.js';
 import { EditFeedbackDto } from './dto/edit-feedback.dto.js';
+import { enqueueFeedbackProcessing } from '../processing/enqueue-feedback-processing.js';
 
 @Injectable()
 export class FeedbackService {
@@ -468,13 +469,17 @@ export class FeedbackService {
     return this.dataSource.transaction(async (manager) => {
       const rows = (await manager.query(
         `
-          SELECT content, version
+          SELECT content, version, content_revision
           FROM feedback
           WHERE workspace_id = $1 AND id = $2
           FOR UPDATE
         `,
         [workspaceId, feedbackId],
-      )) as Array<{ content: string; version: number }>;
+      )) as Array<{
+        content: string;
+        version: number;
+        content_revision: number;
+      }>;
 
       const current = rows[0];
       if (!current) throw new NotFoundException('Feedback not found');
@@ -489,13 +494,13 @@ export class FeedbackService {
         });
       }
 
+      const nextContentRevision = current.content_revision + 1;
+
       await manager.query(
-        `
-          UPDATE feedback
-          SET content = $3, version = version + 1
-          WHERE workspace_id = $1 AND id = $2
-        `,
-        [workspaceId, feedbackId, content],
+        `UPDATE feedback
+         SET content = $3, version = version + 1, content_revision = $4
+         WHERE workspace_id = $1 AND id = $2`,
+        [workspaceId, feedbackId, content, nextContentRevision],
       );
 
       await this.writeAudit(
@@ -506,6 +511,13 @@ export class FeedbackService {
         'feedback.edited',
         { content: current.content, version: current.version },
         { content, version: current.version + 1 },
+      );
+
+      await enqueueFeedbackProcessing(
+        manager,
+        workspaceId,
+        feedbackId,
+        nextContentRevision,
       );
 
       return manager.getRepository(Feedback).findOneByOrFail({
@@ -533,7 +545,7 @@ export class FeedbackService {
             (workspace_id, create_request_user_id, create_request_key)
             WHERE create_request_key IS NOT NULL
           DO NOTHING
-          RETURNING id
+          RETURNING id, content_revision
         `,
         [
           workspaceId,
@@ -541,7 +553,7 @@ export class FeedbackService {
           dto.requestKey ?? null,
           dto.requestKey ? userId : null,
         ],
-      )) as Array<{ id: string }>;
+      )) as Array<{ id: string; content_revision: number }>;
 
       if (!inserted[0]) {
         const existing = await manager.getRepository(Feedback).findOneBy({
@@ -570,6 +582,13 @@ export class FeedbackService {
         'feedback.created',
         null,
         { content: feedback.content, version: feedback.version },
+      );
+
+      await enqueueFeedbackProcessing(
+        manager,
+        workspaceId,
+        feedback.id,
+        inserted[0].content_revision,
       );
 
       return feedback;
