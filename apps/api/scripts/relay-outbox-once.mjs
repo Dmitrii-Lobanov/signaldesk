@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import amqp from 'amqplib';
 import pg from 'pg';
@@ -99,37 +100,75 @@ async function publishOne(channel, event) {
   }
 }
 
+async function relayOne(channel) {
+  const event = await claimOne();
+  if (!event) return false;
+
+  await publishOne(channel, event);
+
+  const result = await pool.query(
+    `UPDATE processing_outbox
+     SET published_at = now(), lease_token = NULL, lease_expires_at = NULL
+     WHERE event_id = $1 AND lease_token = $2
+       AND lease_expires_at > now() AND published_at IS NULL`,
+    [event.event_id, event.lease_token],
+  );
+
+  if (result.rowCount !== 1) {
+    throw new Error(`Lease expired or changed for event ${event.event_id}`);
+  }
+
+  console.log(`Published outbox event ${event.event_id}`);
+  return true;
+}
+
 async function run() {
+  const watch = process.argv.includes('--watch');
+  let stopping = false;
+  let brokerClosed = false;
+  const stop = () => {
+    stopping = true;
+  };
+
   const connection = await amqp.connect(RABBITMQ_URL, { timeout: 5000 });
   connection.on('error', () => console.error('RabbitMQ connection error'));
+
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 
   try {
     const channel = await connection.createConfirmChannel();
     channel.on('error', () => console.error('RabbitMQ channel error'));
+    channel.once('close', () => {
+      brokerClosed = true;
+    });
     await declareTopology(channel);
 
-    const event = await claimOne();
-    if (!event) {
-      console.log('No due outbox events.');
-      return;
+    if (watch) console.log('Watching for due outbox events.');
+
+    while (!stopping) {
+      if (brokerClosed) throw new Error('RabbitMQ relay channel closed');
+
+      const published = await relayOne(channel);
+      if (published) {
+        if (!watch) break;
+        continue;
+      }
+
+      if (!watch) {
+        console.log('No due outbox events.');
+        break;
+      }
+
+      if (!stopping) await sleep(1000);
     }
-
-    await publishOne(channel, event);
-
-    const result = await pool.query(
-      `UPDATE processing_outbox
-       SET published_at = now(), lease_token = NULL, lease_expires_at = NULL
-       WHERE event_id = $1 AND lease_token = $2
-         AND lease_expires_at > now() AND published_at IS NULL`,
-      [event.event_id, event.lease_token],
-    );
-
-    if (result.rowCount !== 1) {
-      throw new Error(`Lease expired or changed for event ${event.event_id}`);
-    }
-    console.log(`Published outbox event ${event.event_id}`);
   } finally {
-    await connection.close();
+    try {
+      await connection.close();
+    } finally {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+    }
   }
 }
 
