@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import amqp from 'amqplib';
 import pg from 'pg';
 import { normalizeFeedback } from '../dist/processing/normalize-feedback.js';
@@ -151,23 +152,42 @@ async function processDelivery(channel, message) {
 }
 
 async function run() {
+  const watch = process.argv.includes('--watch');
+  let stopping = false;
+  const stop = () => {
+    stopping = true;
+  };
+
   const connection = await amqp.connect(RABBITMQ_URL, { timeout: 5000 });
   connection.on('error', () => console.error('RabbitMQ connection error'));
+
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 
   try {
     const channel = await connection.createChannel();
     channel.on('error', () => console.error('RabbitMQ channel error'));
-    const message = await channel.get(queue, { noAck: false });
 
-    if (message === false) {
-      console.log('No feedback processing messages ready.');
-      return;
-    }
+    if (watch) console.log('Watching for feedback processing messages.');
 
-    await processDelivery(channel, message);
+    do {
+      const message = await channel.get(queue, { noAck: false });
+
+      if (message) {
+        await processDelivery(channel, message);
+      } else if (watch && !stopping) {
+        await sleep(1000);
+      } else if (!watch) {
+        console.log('No feedback processing messages ready.');
+      }
+    } while (watch && !stopping);
   } finally {
-    // Closing the connection returns any unacknowledged delivery to the queue.
-    await connection.close();
+    try {
+      await connection.close();
+    } finally {
+      process.off('SIGINT', stop);
+      process.off('SIGTERM', stop);
+    }
   }
 }
 
