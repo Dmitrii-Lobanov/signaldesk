@@ -146,6 +146,10 @@ async function processDelivery(channel, message) {
   }
 
   channel.ack(message);
+  await channel.checkQueue(queue);
+  console.log(`Acknowledged ${event.eventId} (${outcome})`);
+
+  channel.ack(message);
   console.log(`Acknowledged ${event.eventId} (${outcome})`);
 }
 
