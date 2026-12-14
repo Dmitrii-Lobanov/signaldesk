@@ -351,3 +351,27 @@ dead-letter publication.
 The production retry delays and jitter were covered separately
 by unit tests. The local failure simulation and accelerated
 retry delays were removed after verification.
+
+## Duplicate dead-letter delivery verification
+
+Verified locally on 2026-12-14.
+
+An existing terminal failure event was republished twice using
+its original event ID, failure ID, job ID, and message payload.
+
+The failure recorder consumed both duplicate deliveries.
+
+### Verified behavior
+
+- Both deliveries were identified as duplicates.
+- Both deliveries were acknowledged successfully.
+- Exactly one quarantine record remained in PostgreSQL.
+- The original quarantine timestamp remained unchanged.
+- Both RabbitMQ queues returned to zero ready and
+  unacknowledged messages.
+
+Result: PASS.
+
+This verifies idempotent failure recording under duplicate
+publication. An actual process crash between database commit
+and broker acknowledgement remains a separate recovery test.
