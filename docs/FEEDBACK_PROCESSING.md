@@ -299,3 +299,55 @@ Future background AI processing uses its own queue and human-review flow.
 - Entire host down: the initial deployment is unavailable.
 
 Detailed acceptance tests are defined in Epic 1, Step 6.
+
+## Local retry and dead-letter verification
+
+Verified on 2026-12-14 using PostgreSQL, RabbitMQ, the continuous
+outbox relay, and the continuous processing worker.
+
+Controlled temporary failures were injected locally. Retry delays
+were reduced to three seconds for testing while preserving the
+five-attempt limit.
+
+### Temporary failure recovery
+
+Feedback content: `Test temporary failure`
+
+- Attempt 1 failed with `PROCESSING_TEMPORARILY_UNAVAILABLE`.
+- A retry was scheduled through the transactional outbox.
+- Attempt 2 completed automatically.
+- The processing result contained three words.
+- PostgreSQL retained one failed attempt and two processing receipts.
+- No dead-letter message was published for this job.
+
+Result: PASS.
+
+### Exhausted retries
+
+Feedback content: `Test exhausted retries`
+
+- Attempts 1–4 failed and scheduled delayed retries.
+- Attempt 5 exhausted the retry policy.
+- The job transitioned to `failed`.
+- PostgreSQL retained five failed attempts and five processing receipts.
+- The terminal attempt received a failure identifier.
+- The relay published one failure event to the dead-letter queue.
+
+Result: PASS.
+
+### Final RabbitMQ state
+
+| Queue                                 | Ready | Unacknowledged |
+| ------------------------------------- | ----- | -------------- |
+| signaldesk.feedback.processing.v1     | 0     | 0              |
+| signaldesk.feedback.processing.dlq.v1 | 1     | 0              |
+
+### Verification scope
+
+This exercise verified automatic retry scheduling, successful
+recovery, bounded attempts, failure history, and terminal
+dead-letter publication.
+
+The production retry delays and jitter were covered separately
+by unit tests. The local failure simulation and accelerated
+retry delays were removed after verification.
