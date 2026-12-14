@@ -10,6 +10,10 @@ import {
   PROCESSING_EVENT_TYPE,
   PROCESSOR_VERSION,
 } from '../dist/processing/processing-event.js';
+import {
+  InvalidProcessingMessage,
+  quarantineMessage,
+} from './quarantine-message.mjs';
 
 const queue = 'signaldesk.feedback.processing.v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -30,18 +34,45 @@ pool.on('error', () => {
 });
 
 function readEvent(message) {
-  const event = JSON.parse(message.content.toString('utf8'));
-  const data = event?.data;
+  if (message.content.length > 64 * 1024) {
+    throw new InvalidProcessingMessage('PAYLOAD_TOO_LARGE');
+  }
+
+  let event;
+
+  try {
+    event = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(message.content),
+    );
+  } catch {
+    throw new InvalidProcessingMessage('INVALID_JSON');
+  }
+
+  if (event?.type !== PROCESSING_EVENT_TYPE) {
+    throw new InvalidProcessingMessage('INVALID_EVENT');
+  }
+
+  if (event.schemaVersion !== 1) {
+    throw new InvalidProcessingMessage('UNSUPPORTED_SCHEMA');
+  }
+
+  const data = event.data;
+
+  if (
+    typeof data?.processorVersion === 'string' &&
+    data.processorVersion !== PROCESSOR_VERSION
+  ) {
+    throw new InvalidProcessingMessage('UNSUPPORTED_PROCESSOR');
+  }
+
   const identifiers = [
-    event?.eventId,
-    event?.workspaceId,
+    event.eventId,
+    event.workspaceId,
     data?.feedbackId,
     data?.jobId,
   ];
 
   if (
-    event?.type !== PROCESSING_EVENT_TYPE ||
-    event.schemaVersion !== 1 ||
     event.eventId !== message.properties.messageId ||
     identifiers.some((id) => typeof id !== 'string' || !uuid.test(id)) ||
     typeof event.correlationId !== 'string' ||
@@ -59,7 +90,7 @@ function readEvent(message) {
     data.attempt < 1 ||
     data.attempt > MAX_PROCESSING_ATTEMPTS
   ) {
-    throw new Error('Invalid feedback processing event');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   return event;
@@ -249,13 +280,28 @@ async function saveResult(client, event) {
 }
 
 async function processDelivery(channel, message) {
-  const event = readEvent(message);
   const client = await pool.connect();
+
   let outcome;
+  let event;
 
   try {
     await client.query('BEGIN');
-    outcome = await saveResult(client, event);
+
+    try {
+      event = readEvent(message);
+    } catch (error) {
+      if (!(error instanceof InvalidProcessingMessage)) {
+        throw error;
+      }
+
+      outcome = await quarantineMessage(client, queue, message, error.code);
+    }
+
+    if (event) {
+      outcome = await saveResult(client, event);
+    }
+
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
@@ -266,7 +312,12 @@ async function processDelivery(channel, message) {
 
   channel.ack(message);
   await channel.checkQueue(queue);
-  console.log(`Acknowledged ${event.eventId} (${outcome})`);
+
+  if (event) {
+    console.log(`Acknowledged ${event.eventId} (${outcome})`);
+  } else {
+    console.log(`Acknowledged malformed message (${outcome})`);
+  }
 }
 
 try {

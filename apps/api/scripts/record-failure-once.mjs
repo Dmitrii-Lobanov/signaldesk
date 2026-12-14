@@ -31,6 +31,23 @@ function readFailure(message) {
 
   const data = event?.data;
 
+  if (event?.type === 'feedback.processing.malformed') {
+    if (
+      event.schemaVersion !== 1 ||
+      typeof event.eventId !== 'string' ||
+      !uuid.test(event.eventId) ||
+      event.eventId !== message.properties.messageId ||
+      typeof data?.failureId !== 'string' ||
+      !uuid.test(data.failureId) ||
+      typeof data.errorCode !== 'string' ||
+      data.sourceQueue !== 'signaldesk.feedback.processing.v1'
+    ) {
+      throw new Error('Invalid malformed-message failure envelope');
+    }
+
+    return event;
+  }
+
   const identifiers = [
     event?.eventId,
     event?.workspaceId,
@@ -63,7 +80,54 @@ function readFailure(message) {
   return event;
 }
 
+async function reconcileMalformedFailure(client, event) {
+  const { eventId, data } = event;
+
+  const result = await client.query(
+    `SELECT m.failure_id, m.recorded_at
+     FROM malformed_processing_messages m
+     JOIN processing_outbox o
+       ON o.malformed_failure_id = m.failure_id
+     WHERE m.failure_id = $1
+       AND m.error_code = $2
+       AND m.source_queue = $3
+       AND o.event_id = $4
+       AND o.exchange_name = 'signaldesk.failures'
+       AND o.routing_key = 'feedback.processing.failed.v1'
+       AND o.envelope = $5::jsonb
+     FOR UPDATE OF m`,
+    [
+      data.failureId,
+      data.errorCode,
+      data.sourceQueue,
+      eventId,
+      JSON.stringify(event),
+    ],
+  );
+
+  if (result.rowCount !== 1) {
+    throw new Error('Malformed failure does not match quarantine');
+  }
+
+  if (result.rows[0].recorded_at !== null) {
+    return 'duplicate';
+  }
+
+  await client.query(
+    `UPDATE malformed_processing_messages
+     SET recorded_at = now()
+     WHERE failure_id = $1`,
+    [data.failureId],
+  );
+
+  return 'malformed-recorded';
+}
+
 async function saveFailure(client, event) {
+  if (event.type === 'feedback.processing.malformed') {
+    return reconcileMalformedFailure(client, event);
+  }
+
   const { eventId, workspaceId, data } = event;
 
   const existing = await client.query(
