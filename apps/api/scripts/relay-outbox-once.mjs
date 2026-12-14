@@ -1,7 +1,6 @@
-import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import amqp from 'amqplib';
 import pg from 'pg';
+import { runRabbitMQ } from './rabbitmq-runner.mjs';
 
 const { DATABASE_URL, RABBITMQ_URL } = process.env;
 if (!DATABASE_URL || !RABBITMQ_URL) {
@@ -12,6 +11,10 @@ const pool = new pg.Pool({
   connectionString: DATABASE_URL,
   connectionTimeoutMillis: 5000,
   statement_timeout: 10000,
+});
+
+pool.on('error', () => {
+  console.error('[relay] Idle PostgreSQL connection error.');
 });
 
 async function claimOne() {
@@ -122,60 +125,25 @@ async function relayOne(channel) {
   return true;
 }
 
-async function run() {
-  const watch = process.argv.includes('--watch');
-  let stopping = false;
-  let brokerClosed = false;
-  const stop = () => {
-    stopping = true;
-  };
-
-  const connection = await amqp.connect(RABBITMQ_URL, { timeout: 5000 });
-  connection.on('error', () => console.error('RabbitMQ connection error'));
-
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-
-  try {
-    const channel = await connection.createConfirmChannel();
-    channel.on('error', () => console.error('RabbitMQ channel error'));
-    channel.once('close', () => {
-      brokerClosed = true;
-    });
-    await declareTopology(channel);
-
-    if (watch) console.log('Watching for due outbox events.');
-
-    while (!stopping) {
-      if (brokerClosed) throw new Error('RabbitMQ relay channel closed');
-
-      const published = await relayOne(channel);
-      if (published) {
-        if (!watch) break;
-        continue;
-      }
-
-      if (!watch) {
-        console.log('No due outbox events.');
-        break;
-      }
-
-      if (!stopping) await sleep(1000);
-    }
-  } finally {
-    try {
-      await connection.close();
-    } finally {
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-    }
-  }
-}
-
 try {
-  await run();
-} catch (error) {
-  console.error(error.message);
+  await runRabbitMQ({
+    name: 'relay',
+    url: RABBITMQ_URL,
+    confirm: true,
+    setup: declareTopology,
+
+    async execute(channel) {
+      const published = await relayOne(channel);
+
+      if (!published && !process.argv.includes('--watch')) {
+        console.log('No due outbox events.');
+      }
+
+      return published;
+    },
+  });
+} catch {
+  console.error('[relay] Execution failed.');
   process.exitCode = 1;
 } finally {
   await pool.end();

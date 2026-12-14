@@ -3,8 +3,7 @@ import {
   getRetryDelayMs,
   MAX_PROCESSING_ATTEMPTS,
 } from '../dist/processing/retry-policy.js';
-import { setTimeout as sleep } from 'node:timers/promises';
-import amqp from 'amqplib';
+import { runRabbitMQ } from './rabbitmq-runner.mjs';
 import pg from 'pg';
 import { normalizeFeedback } from '../dist/processing/normalize-feedback.js';
 import {
@@ -24,6 +23,10 @@ const pool = new pg.Pool({
   connectionString: DATABASE_URL,
   connectionTimeoutMillis: 5000,
   statement_timeout: 10000,
+});
+
+pool.on('error', () => {
+  console.error('[worker] Idle PostgreSQL connection error.');
 });
 
 function readEvent(message) {
@@ -266,50 +269,31 @@ async function processDelivery(channel, message) {
   console.log(`Acknowledged ${event.eventId} (${outcome})`);
 }
 
-async function run() {
-  const watch = process.argv.includes('--watch');
-  let stopping = false;
-  const stop = () => {
-    stopping = true;
-  };
-
-  const connection = await amqp.connect(RABBITMQ_URL, { timeout: 5000 });
-  connection.on('error', () => console.error('RabbitMQ connection error'));
-
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-
-  try {
-    const channel = await connection.createChannel();
-    channel.on('error', () => console.error('RabbitMQ channel error'));
-
-    if (watch) console.log('Watching for feedback processing messages.');
-
-    do {
-      const message = await channel.get(queue, { noAck: false });
-
-      if (message) {
-        await processDelivery(channel, message);
-      } else if (watch && !stopping) {
-        await sleep(1000);
-      } else if (!watch) {
-        console.log('No feedback processing messages ready.');
-      }
-    } while (watch && !stopping);
-  } finally {
-    try {
-      await connection.close();
-    } finally {
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-    }
-  }
-}
-
 try {
-  await run();
-} catch (error) {
-  console.error(error.message);
+  await runRabbitMQ({
+    name: 'worker',
+    url: RABBITMQ_URL,
+
+    async execute(channel) {
+      const message = await channel.get(queue, {
+        noAck: false,
+      });
+
+      if (!message) {
+        if (!process.argv.includes('--watch')) {
+          console.log('No feedback processing messages ready.');
+        }
+
+        return false;
+      }
+
+      await processDelivery(channel, message);
+
+      return true;
+    },
+  });
+} catch {
+  console.error('[worker] Execution failed.');
   process.exitCode = 1;
 } finally {
   await pool.end();

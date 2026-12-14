@@ -1,5 +1,4 @@
-import { setTimeout as sleep } from 'node:timers/promises';
-import amqp from 'amqplib';
+import { runRabbitMQ } from './rabbitmq-runner.mjs';
 import pg from 'pg';
 
 const queue = 'signaldesk.feedback.processing.dlq.v1';
@@ -15,6 +14,10 @@ const pool = new pg.Pool({
   connectionString: DATABASE_URL,
   connectionTimeoutMillis: 5000,
   statement_timeout: 10000,
+});
+
+pool.on('error', () => {
+  console.error('[failure-recorder] Idle PostgreSQL connection error.');
 });
 
 function readFailure(message) {
@@ -169,61 +172,31 @@ async function recordDelivery(channel, message) {
   console.log(`Acknowledged failure ${event.data.failureId} (${outcome})`);
 }
 
-async function run() {
-  const watch = process.argv.includes('--watch');
-  let stopping = false;
-
-  const stop = () => {
-    stopping = true;
-  };
-
-  const connection = await amqp.connect(RABBITMQ_URL, {
-    timeout: 5000,
-  });
-
-  connection.on('error', () => {
-    console.error('RabbitMQ connection error');
-  });
-
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
-
-  try {
-    const channel = await connection.createChannel();
-
-    channel.on('error', () => {
-      console.error('RabbitMQ channel error');
-    });
-
-    if (watch) {
-      console.log('Watching for dead-letter messages.');
-    }
-
-    do {
-      const message = await channel.get(queue, { noAck: false });
-
-      if (message) {
-        await recordDelivery(channel, message);
-      } else if (watch && !stopping) {
-        await sleep(1000);
-      } else if (!watch) {
-        console.log('No dead-letter messages ready.');
-      }
-    } while (watch && !stopping);
-  } finally {
-    try {
-      await connection.close();
-    } finally {
-      process.off('SIGINT', stop);
-      process.off('SIGTERM', stop);
-    }
-  }
-}
-
 try {
-  await run();
+  await runRabbitMQ({
+    name: 'failure-recorder',
+    url: RABBITMQ_URL,
+
+    async execute(channel) {
+      const message = await channel.get(queue, {
+        noAck: false,
+      });
+
+      if (!message) {
+        if (!process.argv.includes('--watch')) {
+          console.log('No dead-letter messages ready.');
+        }
+
+        return false;
+      }
+
+      await recordDelivery(channel, message);
+
+      return true;
+    },
+  });
 } catch {
-  console.error('Failure recorder stopped before completing delivery.');
+  console.error('[failure-recorder] Execution failed.');
   process.exitCode = 1;
 } finally {
   await pool.end();
