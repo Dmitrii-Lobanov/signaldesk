@@ -1,3 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import {
+  getRetryDelayMs,
+  MAX_PROCESSING_ATTEMPTS,
+} from '../dist/processing/retry-policy.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import amqp from 'amqplib';
 import pg from 'pg';
@@ -49,7 +54,7 @@ function readEvent(message) {
     data.contentRevision > 2147483647 ||
     !Number.isInteger(data.attempt) ||
     data.attempt < 1 ||
-    data.attempt > 5
+    data.attempt > MAX_PROCESSING_ATTEMPTS
   ) {
     throw new Error('Invalid feedback processing event');
   }
@@ -57,12 +62,99 @@ function readEvent(message) {
   return event;
 }
 
+class RetryableProcessingError extends Error {}
+
+async function scheduleFailure(client, event) {
+  const { eventId, workspaceId, correlationId, data } = event;
+  const { jobId, attempt, feedbackId, contentRevision } = data;
+
+  const delay = getRetryDelayMs(attempt);
+  const terminal = delay === null;
+  const status = terminal ? 'failed' : 'retrying';
+  const failureId = terminal ? randomUUID() : null;
+  const errorCode = 'PROCESSING_TEMPORARILY_UNAVAILABLE';
+
+  const {
+    rows: [record],
+  } = await client.query(
+    `INSERT INTO feedback_processing_attempts
+       (event_id, job_id, attempt, error_code, retry_at, failure_id)
+     VALUES (
+       $1, $2, $3, $4,
+       now() + $5::integer * interval '1 millisecond',
+       $6
+     )
+     RETURNING failed_at, retry_at`,
+    [eventId, jobId, attempt, errorCode, delay, failureId],
+  );
+
+  const nextEventId = randomUUID();
+  const occurredAt = record.failed_at.toISOString();
+
+  const envelope = terminal
+    ? {
+        eventId: nextEventId,
+        type: 'feedback.processing.failed',
+        schemaVersion: 1,
+        occurredAt,
+        workspaceId,
+        correlationId,
+        causationId: eventId,
+        data: {
+          failureId,
+          originalEventId: eventId,
+          feedbackId,
+          contentRevision,
+          jobId,
+          attempt,
+          processorVersion: data.processorVersion,
+          failedAt: occurredAt,
+          errorCode,
+        },
+      }
+    : {
+        ...event,
+        eventId: nextEventId,
+        occurredAt,
+        causationId: eventId,
+        data: {
+          ...data,
+          attempt: attempt + 1,
+        },
+      };
+
+  await client.query(
+    `UPDATE feedback_processing_jobs
+     SET status = $2, attempt = $3
+     WHERE id = $1`,
+    [jobId, status, terminal ? attempt : attempt + 1],
+  );
+
+  await client.query(
+    `INSERT INTO processing_outbox
+       (event_id, job_id, exchange_name, routing_key,
+        envelope, available_at)
+     VALUES ($1, $2, $3, $4, $5::jsonb, COALESCE($6, now()))`,
+    [
+      nextEventId,
+      jobId,
+      terminal ? 'signaldesk.failures' : 'signaldesk.processing',
+      terminal
+        ? 'feedback.processing.failed.v1'
+        : 'feedback.processing.requested.v1',
+      JSON.stringify(envelope),
+      record.retry_at,
+    ],
+  );
+
+  return status;
+}
+
 async function saveResult(client, event) {
   const { eventId, workspaceId, data } = event;
   const { feedbackId, jobId, contentRevision, attempt, processorVersion } =
     data;
 
-  // Lock feedback first, in the same order as the editor's transaction.
   const {
     rows: [feedback],
   } = await client.query(
@@ -72,55 +164,78 @@ async function saveResult(client, event) {
      FOR UPDATE`,
     [workspaceId, feedbackId],
   );
-  if (!feedback) throw new Error('Processing feedback was not found');
+
+  if (!feedback) {
+    throw new Error('Processing feedback was not found');
+  }
 
   const {
     rows: [job],
   } = await client.query(
-    `SELECT j.status
-     FROM feedback_processing_jobs j
-     WHERE j.id = $1 AND j.workspace_id = $2 AND j.feedback_id = $3
-       AND j.content_revision = $4 AND j.attempt = $5
-       AND j.processor_version = $6
+    `SELECT status, attempt
+     FROM feedback_processing_jobs
+     WHERE id = $1 AND workspace_id = $2
+       AND feedback_id = $3 AND content_revision = $4
+       AND processor_version = $5
      FOR UPDATE`,
-    [
-      jobId,
-      workspaceId,
-      feedbackId,
-      contentRevision,
-      attempt,
-      processorVersion,
-    ],
+    [jobId, workspaceId, feedbackId, contentRevision, processorVersion],
   );
-  if (!job) throw new Error('Event does not match the processing job');
+
+  if (!job) {
+    throw new Error('Event does not match the processing job');
+  }
 
   const receipt = await client.query(
     `SELECT 1 FROM feedback_processing_receipts
      WHERE event_id = $1 AND job_id = $2`,
     [eventId, jobId],
   );
+
   if (receipt.rowCount === 1) return 'duplicate';
 
   const scheduled = await client.query(
     `SELECT 1 FROM processing_outbox
-     WHERE event_id = $1 AND job_id = $2 AND envelope = $3::jsonb`,
+     WHERE event_id = $1 AND job_id = $2
+       AND envelope = $3::jsonb
+       AND available_at <= now()`,
     [eventId, jobId, JSON.stringify(event)],
   );
-  if (scheduled.rowCount !== 1 || job.status !== 'pending') {
-    throw new Error('Event does not match a pending outbox job');
+
+  if (
+    scheduled.rowCount !== 1 ||
+    !['pending', 'retrying'].includes(job.status) ||
+    job.attempt !== attempt
+  ) {
+    throw new Error('Event does not match a scheduled processing job');
   }
 
-  const isCurrent = feedback.content_revision === contentRevision;
-  const status = isCurrent ? 'completed' : 'superseded';
-  const result = isCurrent
-    ? JSON.stringify(normalizeFeedback(feedback.content))
-    : null;
+  let status;
+  let result = null;
 
-  await client.query(
-    `UPDATE feedback_processing_jobs SET status = $2, result = $3::jsonb
-     WHERE id = $1`,
-    [jobId, status, result],
-  );
+  if (feedback.content_revision !== contentRevision) {
+    status = 'superseded';
+  } else {
+    try {
+      result = JSON.stringify(normalizeFeedback(feedback.content));
+      status = 'completed';
+    } catch (error) {
+      if (!(error instanceof RetryableProcessingError)) {
+        throw error;
+      }
+
+      status = await scheduleFailure(client, event);
+    }
+  }
+
+  if (status === 'completed' || status === 'superseded') {
+    await client.query(
+      `UPDATE feedback_processing_jobs
+       SET status = $2, result = $3::jsonb
+       WHERE id = $1`,
+      [jobId, status, result],
+    );
+  }
+
   await client.query(
     `INSERT INTO feedback_processing_receipts (event_id, job_id)
      VALUES ($1, $2)`,
