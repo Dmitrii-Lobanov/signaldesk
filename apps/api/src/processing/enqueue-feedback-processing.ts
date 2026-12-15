@@ -6,13 +6,21 @@ import {
   type FeedbackProcessingRequested,
 } from './processing-event.js';
 
+export interface ProcessingReplay {
+  failureId: string;
+  requestKey: string;
+  requestedBy: string;
+}
+
 export async function enqueueFeedbackProcessing(
   manager: EntityManager,
   workspaceId: string,
   feedbackId: string,
   contentRevision: number,
-): Promise<void> {
+  replay?: ProcessingReplay,
+): Promise<string> {
   const jobId = randomUUID();
+
   const event: FeedbackProcessingRequested = {
     eventId: randomUUID(),
     type: PROCESSING_EVENT_TYPE,
@@ -31,10 +39,27 @@ export async function enqueueFeedbackProcessing(
   };
 
   await manager.query(
-    `INSERT INTO feedback_processing_jobs
-       (id, workspace_id, feedback_id, content_revision, processor_version)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [jobId, workspaceId, feedbackId, contentRevision, PROCESSOR_VERSION],
+    `INSERT INTO feedback_processing_jobs (
+       id,
+       workspace_id,
+       feedback_id,
+       content_revision,
+       processor_version,
+       replay_of_failure_id,
+       replay_request_key,
+       replay_requested_by
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      jobId,
+      workspaceId,
+      feedbackId,
+      contentRevision,
+      PROCESSOR_VERSION,
+      replay?.failureId ?? null,
+      replay?.requestKey ?? null,
+      replay?.requestedBy ?? null,
+    ],
   );
 
   await manager.query(
@@ -49,4 +74,6 @@ export async function enqueueFeedbackProcessing(
       JSON.stringify(event),
     ],
   );
+
+  return jobId;
 }

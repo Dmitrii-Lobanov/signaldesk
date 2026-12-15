@@ -408,7 +408,11 @@ export class FeedbackService {
     workspaceId: string,
     feedbackId: string,
     actorUserId: string,
-    action: 'feedback.created' | 'feedback.edited' | 'feedback.classified',
+    action:
+      | 'feedback.created'
+      | 'feedback.edited'
+      | 'feedback.classified'
+      | 'feedback.processing_replayed',
     before: Record<string, unknown> | null,
     after: Record<string, unknown>,
   ): Promise<void> {

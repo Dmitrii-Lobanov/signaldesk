@@ -14,7 +14,12 @@ export class AuditEventResponseDto {
   actorEmail!: string | null;
 
   @ApiProperty({
-    enum: ['feedback.created', 'feedback.edited', 'feedback.classified'],
+    enum: [
+      'feedback.created',
+      'feedback.edited',
+      'feedback.classified',
+      'feedback.processing_replayed',
+    ],
   })
   action!: string;
 
