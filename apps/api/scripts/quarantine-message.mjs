@@ -41,6 +41,18 @@ export async function quarantineMessage(client, queue, message, errorCode) {
   }
 
   const record = result.rows[0];
+
+  if (queue === 'signaldesk.feedback.processing.dlq.v1') {
+    await client.query(
+      `UPDATE malformed_processing_messages
+     SET recorded_at = now()
+     WHERE failure_id = $1`,
+      [record.failure_id],
+    );
+
+    return 'quarantined-dlq';
+  }
+
   const eventId = randomUUID();
 
   const envelope = {

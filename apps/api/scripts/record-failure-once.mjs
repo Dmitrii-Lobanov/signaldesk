@@ -1,5 +1,9 @@
 import { runRabbitMQ } from './rabbitmq-runner.mjs';
 import pg from 'pg';
+import {
+  InvalidProcessingMessage,
+  quarantineMessage,
+} from './quarantine-message.mjs';
 
 const queue = 'signaldesk.feedback.processing.dlq.v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -24,9 +28,11 @@ function readFailure(message) {
   let event;
 
   try {
-    event = JSON.parse(message.content.toString('utf8'));
+    event = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(message.content),
+    );
   } catch {
-    throw new Error('Invalid failure message JSON');
+    throw new InvalidProcessingMessage('INVALID_JSON');
   }
 
   const data = event?.data;
@@ -42,7 +48,7 @@ function readFailure(message) {
       typeof data.errorCode !== 'string' ||
       data.sourceQueue !== 'signaldesk.feedback.processing.v1'
     ) {
-      throw new Error('Invalid malformed-message failure envelope');
+      throw new InvalidProcessingMessage('INVALID_EVENT');
     }
 
     return event;
@@ -74,7 +80,7 @@ function readFailure(message) {
     typeof data.failedAt !== 'string' ||
     !Number.isFinite(Date.parse(data.failedAt))
   ) {
-    throw new Error('Invalid feedback failure event');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   return event;
@@ -106,7 +112,7 @@ async function reconcileMalformedFailure(client, event) {
   );
 
   if (result.rowCount !== 1) {
-    throw new Error('Malformed failure does not match quarantine');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   if (result.rows[0].recorded_at !== null) {
@@ -141,7 +147,7 @@ async function saveFailure(client, event) {
     const record = existing.rows[0];
 
     if (record.event_id !== eventId || record.job_id !== data.jobId) {
-      throw new Error('Conflicting failure identity');
+      throw new InvalidProcessingMessage('INVALID_EVENT');
     }
 
     return 'duplicate';
@@ -184,7 +190,7 @@ async function saveFailure(client, event) {
   );
 
   if (failure.rowCount !== 1) {
-    throw new Error('Failure does not match a terminal processing attempt');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   const inserted = await client.query(
@@ -205,22 +211,31 @@ async function saveFailure(client, event) {
   );
 
   if (duplicate.rowCount !== 1) {
-    throw new Error('Conflicting failure identity');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   return 'duplicate';
 }
 
 async function recordDelivery(channel, message) {
-  const event = readFailure(message);
   const client = await pool.connect();
 
   let outcome;
+  let event;
 
   try {
     await client.query('BEGIN');
 
-    outcome = await saveFailure(client, event);
+    try {
+      event = readFailure(message);
+      outcome = await saveFailure(client, event);
+    } catch (error) {
+      if (!(error instanceof InvalidProcessingMessage)) {
+        throw error;
+      }
+
+      outcome = await quarantineMessage(client, queue, message, error.code);
+    }
 
     await client.query('COMMIT');
   } catch (error) {
@@ -233,7 +248,11 @@ async function recordDelivery(channel, message) {
   channel.ack(message);
   await channel.checkQueue(queue);
 
-  console.log(`Acknowledged failure ${event.data.failureId} (${outcome})`);
+  if (outcome.includes('quarantine')) {
+    console.log(`Acknowledged invalid DLQ message (${outcome})`);
+  } else {
+    console.log(`Acknowledged failure ${event.data.failureId} (${outcome})`);
+  }
 }
 
 try {

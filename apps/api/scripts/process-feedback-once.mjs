@@ -200,7 +200,7 @@ async function saveResult(client, event) {
   );
 
   if (!feedback) {
-    throw new Error('Processing feedback was not found');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   const {
@@ -216,7 +216,7 @@ async function saveResult(client, event) {
   );
 
   if (!job) {
-    throw new Error('Event does not match the processing job');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   const receipt = await client.query(
@@ -240,7 +240,7 @@ async function saveResult(client, event) {
     !['pending', 'retrying'].includes(job.status) ||
     job.attempt !== attempt
   ) {
-    throw new Error('Event does not match a scheduled processing job');
+    throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
   let status;
@@ -290,16 +290,13 @@ async function processDelivery(channel, message) {
 
     try {
       event = readEvent(message);
+      outcome = await saveResult(client, event);
     } catch (error) {
       if (!(error instanceof InvalidProcessingMessage)) {
         throw error;
       }
 
       outcome = await quarantineMessage(client, queue, message, error.code);
-    }
-
-    if (event) {
-      outcome = await saveResult(client, event);
     }
 
     await client.query('COMMIT');
@@ -313,10 +310,10 @@ async function processDelivery(channel, message) {
   channel.ack(message);
   await channel.checkQueue(queue);
 
-  if (event) {
-    console.log(`Acknowledged ${event.eventId} (${outcome})`);
+  if (outcome.includes('quarantine')) {
+    console.log(`Acknowledged invalid message (${outcome})`);
   } else {
-    console.log(`Acknowledged malformed message (${outcome})`);
+    console.log(`Acknowledged ${event.eventId} (${outcome})`);
   }
 }
 
