@@ -6,8 +6,10 @@ import type {
   ClassificationOption,
   FeedbackClassification,
   FeedbackItem,
+  ProcessingStatus,
 } from "../../../api/feedback";
 import { ClassificationForm } from "./classification-form";
+import { ProcessingPanel } from "./processing-panel";
 import { EditForm } from "./edit-form";
 import styles from "../../page.module.css";
 
@@ -124,25 +126,29 @@ export default async function FeedbackDetail({
 
   const feedback = (await feedbackResponse.json()) as FeedbackItem;
 
-  const [classificationResponse, areasResponse, tagsResponse, userResponse] =
-    await Promise.all([
-      fetchApi(apiBaseUrl, `${feedbackPath}/classification`, cookie),
-      fetchApi(apiBaseUrl, `${workspacePath}/product-areas`, cookie),
-      fetchApi(apiBaseUrl, `${workspacePath}/tags`, cookie),
-      fetchApi(apiBaseUrl, "/me", cookie),
-    ]);
-
-  const historyResponse = await fetchApi(
-    apiBaseUrl,
-    `${feedbackPath}/history`,
-    cookie,
-  );
+  const [
+    classificationResponse,
+    areasResponse,
+    tagsResponse,
+    userResponse,
+    historyResponse,
+    processingResponse,
+  ] = await Promise.all([
+    fetchApi(apiBaseUrl, `${feedbackPath}/classification`, cookie),
+    fetchApi(apiBaseUrl, `${workspacePath}/product-areas`, cookie),
+    fetchApi(apiBaseUrl, `${workspacePath}/tags`, cookie),
+    fetchApi(apiBaseUrl, "/me", cookie),
+    fetchApi(apiBaseUrl, `${feedbackPath}/history`, cookie),
+    fetchApi(apiBaseUrl, `${feedbackPath}/processing`, cookie),
+  ]);
 
   const relatedResponses = [
     classificationResponse,
     areasResponse,
     tagsResponse,
     userResponse,
+    historyResponse,
+    processingResponse,
   ];
 
   if (relatedResponses.some((response) => response?.status === 401)) {
@@ -201,6 +207,12 @@ export default async function FeedbackDetail({
     ? ((await historyResponse.json()) as AuditEvent[])
     : null;
 
+  const processing = processingResponse?.ok
+    ? ((await processingResponse
+        .json()
+        .catch(() => null)) as ProcessingStatus | null)
+    : null;
+
   const isEditor = user.memberships.some(
     (membership) =>
       membership.workspaceId === workspaceId && membership.role === "editor",
@@ -229,6 +241,8 @@ export default async function FeedbackDetail({
             <dd>{new Date(feedback.createdAt).toLocaleString()}</dd>
           </dl>
         </article>
+
+        <ProcessingPanel processing={processing} />
 
         <section aria-labelledby="classification-heading">
           <h2 id="classification-heading">Classification</h2>
@@ -261,7 +275,9 @@ export default async function FeedbackDetail({
                     ? "Created"
                     : event.action === "feedback.edited"
                       ? "Edited"
-                      : "Classified"}{" "}
+                      : event.action === "feedback.processing_replayed"
+                        ? "Processing replay requested"
+                        : "Classified"}{" "}
                   by {event.actorEmail ?? event.actorUserId} on{" "}
                   <time dateTime={event.createdAt}>
                     {new Date(event.createdAt).toLocaleString()}

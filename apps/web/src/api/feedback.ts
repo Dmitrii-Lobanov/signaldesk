@@ -2,6 +2,9 @@ import type { components } from "./schema";
 
 export type FeedbackItem = components["schemas"]["FeedbackResponseDto"];
 
+export type ProcessingStatus =
+  components["schemas"]["ProcessingStatusResponseDto"];
+
 export type ClassificationOption =
   components["schemas"]["ClassificationOptionResponseDto"];
 

@@ -304,6 +304,99 @@
   gap: 0.75rem;
 }
 
+/* Background processing */
+
+.processingHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.processingHeader h2 {
+  margin-bottom: 0;
+}
+
+.processingBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.35rem 0.75rem;
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.processingBadge::before {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.processingBadge[data-status="completed"] {
+  color: #166534;
+  background: #dcfce7;
+}
+
+.processingBadge[data-status="pending"],
+.processingBadge[data-status="processing"] {
+  color: #1e40af;
+  background: #dbeafe;
+}
+
+.processingBadge[data-status="retrying"] {
+  color: #92400e;
+  background: #fef3c7;
+}
+
+.processingBadge[data-status="failed"] {
+  color: #991b1b;
+  background: #fee2e2;
+}
+
+.processingBadge[data-status="not_started"] {
+  color: #475569;
+  background: #f1f5f9;
+}
+
+.processingMessage {
+  margin-top: 1rem;
+  font-size: 0.875rem;
+  line-height: 1.6;
+}
+
+.processingRefresh {
+  margin-top: 1.25rem;
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.processingRefresh:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+
+.processingRefresh:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.processingRefresh:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+
 /* Feedback detail layout */
 .detailMain {
   max-width: 880px;
