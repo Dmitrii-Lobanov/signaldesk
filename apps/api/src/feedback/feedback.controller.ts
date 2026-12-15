@@ -33,6 +33,10 @@ import { ListFeedbackQueryDto } from './dto/list-feedback-query.dto.js';
 import { AuditEventResponseDto } from './dto/audit-event-response.dto.js';
 import { EditFeedbackDto } from './dto/edit-feedback.dto.js';
 import { FeedbackRateLimitGuard } from '../operations/feedback-rate-limit.guard.js';
+import {
+  ReplayProcessingDto,
+  ReplayProcessingResponseDto,
+} from './dto/replay-processing.dto.js';
 
 @ApiTags('feedback')
 @UseGuards(FeedbackRateLimitGuard)
@@ -111,6 +115,31 @@ export class FeedbackController {
     @Body() dto: UpdateFeedbackClassificationDto,
   ) {
     return this.feedbackService.updateClassification(
+      workspaceId,
+      session.user.id,
+      feedbackId,
+      dto,
+    );
+  }
+
+  @Post(':feedbackId/processing/replay')
+  @ApiCreatedResponse({ type: ReplayProcessingResponseDto })
+  @ApiBadRequestResponse({ description: 'Invalid replay request' })
+  @ApiUnauthorizedResponse({ description: 'Sign-in required' })
+  @ApiForbiddenResponse({ description: 'Editor access required' })
+  @ApiNotFoundResponse({
+    description: 'Feedback or processing failure not found',
+  })
+  @ApiConflictResponse({
+    description: 'Processing state prevents replay',
+  })
+  replayProcessing(
+    @Param('workspaceId', new ParseUUIDPipe()) workspaceId: string,
+    @Param('feedbackId', new ParseUUIDPipe()) feedbackId: string,
+    @Session() session: UserSession,
+    @Body() dto: ReplayProcessingDto,
+  ) {
+    return this.feedbackService.replayProcessing(
       workspaceId,
       session.user.id,
       feedbackId,

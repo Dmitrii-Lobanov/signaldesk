@@ -20,6 +20,11 @@ import { Feedback } from './entity/feedback.entity.js';
 import { AuditEventResponseDto } from './dto/audit-event-response.dto.js';
 import { EditFeedbackDto } from './dto/edit-feedback.dto.js';
 import { enqueueFeedbackProcessing } from '../processing/enqueue-feedback-processing.js';
+import { PROCESSOR_VERSION } from '../processing/processing-event.js';
+import {
+  ReplayProcessingDto,
+  ReplayProcessingResponseDto,
+} from './dto/replay-processing.dto.js';
 
 @Injectable()
 export class FeedbackService {
@@ -431,6 +436,185 @@ export class FeedbackService {
         JSON.stringify(after),
       ],
     );
+  }
+
+  async replayProcessing(
+    workspaceId: string,
+    userId: string,
+    feedbackId: string,
+    dto: ReplayProcessingDto,
+  ): Promise<ReplayProcessingResponseDto> {
+    return this.dataSource.transaction(async (manager) => {
+      const membership = await manager
+        .getRepository(WorkspaceMembership)
+        .findOne({
+          where: { workspaceId, userId },
+          lock: { mode: 'pessimistic_read' },
+        });
+
+      if (membership?.role !== 'editor') {
+        throw new ForbiddenException('Editor access required');
+      }
+
+      // Serialize concurrent requests using the same idempotency key.
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+        [
+          JSON.stringify([
+            workspaceId.toLowerCase(),
+            userId,
+            dto.requestKey.toLowerCase(),
+          ]),
+        ],
+      );
+
+      const existing = (await manager.query(
+        `SELECT id, feedback_id, replay_of_failure_id
+       FROM feedback_processing_jobs
+       WHERE workspace_id = $1
+         AND replay_requested_by = $2
+         AND replay_request_key = $3`,
+        [workspaceId, userId, dto.requestKey],
+      )) as Array<{
+        id: string;
+        feedback_id: string;
+        replay_of_failure_id: string;
+      }>;
+
+      if (existing[0]) {
+        const job = existing[0];
+
+        if (
+          job.feedback_id !== feedbackId.toLowerCase() ||
+          job.replay_of_failure_id !== dto.failureId.toLowerCase()
+        ) {
+          throw new ConflictException(
+            'Replay request key was already used for another request',
+          );
+        }
+
+        return {
+          jobId: job.id,
+          failureId: job.replay_of_failure_id,
+        };
+      }
+
+      // Use the same lock order as feedback edits and processing.
+      const feedbackRows = (await manager.query(
+        `SELECT content_revision
+       FROM feedback
+       WHERE workspace_id = $1 AND id = $2
+       FOR UPDATE`,
+        [workspaceId, feedbackId],
+      )) as Array<{ content_revision: number }>;
+
+      const feedback = feedbackRows[0];
+
+      if (!feedback) {
+        throw new NotFoundException('Feedback not found');
+      }
+
+      const failures = (await manager.query(
+        `SELECT
+         j.id AS original_job_id,
+         j.status,
+         j.content_revision,
+         j.processor_version
+       FROM feedback_processing_quarantine q
+       JOIN feedback_processing_jobs j ON j.id = q.job_id
+       WHERE q.failure_id = $1
+         AND j.workspace_id = $2
+         AND j.feedback_id = $3
+       FOR UPDATE OF j`,
+        [dto.failureId, workspaceId, feedbackId],
+      )) as Array<{
+        original_job_id: string;
+        status: string;
+        content_revision: number;
+        processor_version: string;
+      }>;
+
+      const failure = failures[0];
+
+      if (!failure) {
+        throw new NotFoundException('Processing failure not found');
+      }
+
+      if (failure.status !== 'failed') {
+        throw new ConflictException('Processing job is not failed');
+      }
+
+      if (failure.content_revision !== feedback.content_revision) {
+        throw new ConflictException('Feedback has changed since this failure');
+      }
+
+      if (failure.processor_version !== PROCESSOR_VERSION) {
+        throw new ConflictException(
+          'Failure belongs to a different processor version',
+        );
+      }
+
+      const replay = (await manager.query(
+        `SELECT id
+       FROM feedback_processing_jobs
+       WHERE replay_of_failure_id = $1`,
+        [dto.failureId],
+      )) as Array<{ id: string }>;
+
+      if (replay.length > 0) {
+        throw new ConflictException('Failure has already been replayed');
+      }
+
+      const active = (await manager.query(
+        `SELECT id
+       FROM feedback_processing_jobs
+       WHERE workspace_id = $1
+         AND feedback_id = $2
+         AND content_revision = $3
+         AND processor_version = $4
+         AND status IN ('pending', 'processing', 'retrying')`,
+        [workspaceId, feedbackId, feedback.content_revision, PROCESSOR_VERSION],
+      )) as Array<{ id: string }>;
+
+      if (active.length > 0) {
+        throw new ConflictException('Processing is already active');
+      }
+
+      const jobId = await enqueueFeedbackProcessing(
+        manager,
+        workspaceId,
+        feedbackId,
+        feedback.content_revision,
+        {
+          failureId: dto.failureId,
+          requestKey: dto.requestKey,
+          requestedBy: userId,
+        },
+      );
+
+      await this.writeAudit(
+        manager,
+        workspaceId,
+        feedbackId,
+        userId,
+        'feedback.processing_replayed',
+        {
+          failureId: dto.failureId.toLowerCase(),
+          jobId: failure.original_job_id,
+          status: 'failed',
+        },
+        {
+          jobId,
+          status: 'pending',
+          contentRevision: feedback.content_revision,
+        },
+      );
+
+      return {
+        jobId,
+        failureId: dto.failureId.toLowerCase(),
+      };
+    });
   }
 
   async history(

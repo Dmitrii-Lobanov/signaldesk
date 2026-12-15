@@ -37,6 +37,154 @@ describe('Reliable feedback changes (e2e)', () => {
       .expect(201);
   }
 
+  async function createFailedProcessingJob() {
+    const created = await create(`Replay test ${randomUUID()}`);
+    const feedbackId = created.body.id as string;
+    const failureId = randomUUID();
+    const eventId = randomUUID();
+
+    const jobs = (await database.query(
+      `UPDATE feedback_processing_jobs
+     SET status = 'failed', attempt = 5
+     WHERE workspace_id = $1 AND feedback_id = $2
+     RETURNING id`,
+      [workspaceId, feedbackId],
+    )) as [Array<{ id: string }>, number];
+
+    const jobId = jobs[0][0].id;
+
+    await database.query(
+      `INSERT INTO feedback_processing_attempts
+       (event_id, job_id, attempt, error_code, failure_id)
+     VALUES ($1, $2, 5, $3, $4)`,
+      [randomUUID(), jobId, 'PROCESSING_TEMPORARILY_UNAVAILABLE', failureId],
+    );
+
+    await database.query(
+      `INSERT INTO feedback_processing_quarantine
+       (failure_id, event_id, job_id)
+     VALUES ($1, $2, $3)`,
+      [failureId, eventId, jobId],
+    );
+
+    return {
+      feedbackId,
+      failureId,
+      jobId,
+      url: `${feedbackUrl}/${feedbackId}/processing/replay`,
+    };
+  }
+
+  it('creates one replay job for concurrent duplicate requests', async () => {
+    const failure = await createFailedProcessingJob();
+
+    const body = {
+      failureId: failure.failureId,
+      requestKey: randomUUID(),
+    };
+
+    const replay = () =>
+      request(app.getHttpServer())
+        .post(failure.url)
+        .set('Cookie', editorCookie)
+        .send(body)
+        .expect(201);
+
+    const [first, second] = await Promise.all([replay(), replay()]);
+
+    expect(first.body.jobId).toBe(second.body.jobId);
+    expect(first.body.jobId).not.toBe(failure.jobId);
+    expect(first.body.failureId).toBe(failure.failureId);
+
+    const jobs = (await database.query(
+      `SELECT id, status, attempt
+     FROM feedback_processing_jobs
+     WHERE replay_of_failure_id = $1`,
+      [failure.failureId],
+    )) as Array<{ id: string; status: string; attempt: number }>;
+
+    expect(jobs).toEqual([
+      {
+        id: first.body.jobId,
+        status: 'pending',
+        attempt: 1,
+      },
+    ]);
+
+    const outbox = (await database.query(
+      `SELECT event_id FROM processing_outbox WHERE job_id = $1`,
+      [first.body.jobId],
+    )) as Array<{ event_id: string }>;
+
+    expect(outbox).toHaveLength(1);
+
+    const audit = (await database.query(
+      `SELECT action FROM audit_events
+     WHERE feedback_id = $1
+       AND action = 'feedback.processing_replayed'`,
+      [failure.feedbackId],
+    )) as Array<{ action: string }>;
+
+    expect(audit).toHaveLength(1);
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', editorCookie)
+      .send({ ...body, requestKey: randomUUID() })
+      .expect(409);
+  });
+
+  it('rejects unauthorized and invalid replay requests', async () => {
+    const failure = await createFailedProcessingJob();
+
+    const body = {
+      failureId: failure.failureId,
+      requestKey: randomUUID(),
+    };
+
+    await request(app.getHttpServer()).post(failure.url).send(body).expect(401);
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', viewerCookie)
+      .send(body)
+      .expect(403);
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', editorCookie)
+      .send({ failureId: failure.failureId })
+      .expect(400);
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', editorCookie)
+      .send({ ...body, failureId: randomUUID() })
+      .expect(404);
+  });
+
+  it('rejects replay after the feedback content changes', async () => {
+    const failure = await createFailedProcessingJob();
+
+    await request(app.getHttpServer())
+      .patch(`${feedbackUrl}/${failure.feedbackId}`)
+      .set('Cookie', editorCookie)
+      .send({
+        content: `Updated ${randomUUID()}`,
+        expectedVersion: 1,
+      })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', editorCookie)
+      .send({
+        failureId: failure.failureId,
+        requestKey: randomUUID(),
+      })
+      .expect(409);
+  });
+
   it('rolls back an edit when its audit write fails', async () => {
     const original = `Original ${randomUUID()}`;
     const attempted = `Rejected ${randomUUID()}`;
