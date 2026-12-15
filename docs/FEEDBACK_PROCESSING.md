@@ -375,3 +375,25 @@ Result: PASS.
 This verifies idempotent failure recording under duplicate
 publication. An actual process crash between database commit
 and broker acknowledgement remains a separate recovery test.
+
+## Authorized manual replay verification
+
+Verified locally on 2026-12-15 using an existing quarantined
+terminal failure and an authenticated editor account.
+
+### Verified behavior
+
+- An authorized replay created a new processing job.
+- The original failed job retained its five attempts.
+- The new job referenced the original failure.
+- Repeating the request with the same idempotency key returned
+  the existing replay job.
+- A different request key for the same failure returned HTTP 409.
+- Exactly one replay audit event was recorded.
+- Exactly one replay outbox event was published.
+- The processing worker completed the replay on attempt one.
+- Exactly one processing receipt was persisted.
+- Both RabbitMQ queues returned to zero ready and
+  unacknowledged messages.
+
+Result: PASS.
