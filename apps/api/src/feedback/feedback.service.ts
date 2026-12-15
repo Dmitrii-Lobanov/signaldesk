@@ -25,6 +25,10 @@ import {
   ReplayProcessingDto,
   ReplayProcessingResponseDto,
 } from './dto/replay-processing.dto.js';
+import type {
+  ProcessingStatus,
+  ProcessingStatusResponseDto,
+} from './dto/processing-status-response.dto.js';
 
 @Injectable()
 export class FeedbackService {
@@ -44,7 +48,7 @@ export class FeedbackService {
     workspaceId: string,
     userId: string,
     requiredRole: 'editor' | 'viewer',
-  ): Promise<void> {
+  ): Promise<WorkspaceMembership> {
     const membership = await this.membershipRepository.findOneBy({
       workspaceId,
       userId,
@@ -56,6 +60,8 @@ export class FeedbackService {
     ) {
       throw new ForbiddenException('Workspace access denied');
     }
+
+    return membership;
   }
 
   async requireEditor(workspaceId: string, userId: string): Promise<void> {
@@ -436,6 +442,114 @@ export class FeedbackService {
         JSON.stringify(after),
       ],
     );
+  }
+
+  async getProcessingStatus(
+    workspaceId: string,
+    userId: string,
+    feedbackId: string,
+  ): Promise<ProcessingStatusResponseDto> {
+    const membership = await this.requireMembership(
+      workspaceId,
+      userId,
+      'viewer',
+    );
+
+    const rows = (await this.dataSource.query(
+      `SELECT
+       f.id AS feedback_id,
+       f.content_revision,
+       j.status,
+       j.attempt,
+       (j.result->>'wordCount')::integer AS word_count,
+       (j.result->>'characterCount')::integer AS character_count,
+       a.error_code,
+       a.retry_at,
+       q.failure_id,
+       EXISTS (
+         SELECT 1
+         FROM feedback_processing_jobs active
+         WHERE active.workspace_id = f.workspace_id
+           AND active.feedback_id = f.id
+           AND active.content_revision = f.content_revision
+           AND active.processor_version = $3
+           AND active.status IN ('pending', 'processing', 'retrying')
+       ) AS has_active_job
+     FROM feedback f
+
+     LEFT JOIN LATERAL (
+       SELECT job.id, job.status, job.attempt, job.result
+       FROM feedback_processing_jobs job
+       WHERE job.workspace_id = f.workspace_id
+         AND job.feedback_id = f.id
+         AND job.content_revision = f.content_revision
+         AND job.processor_version = $3
+         AND job.status <> 'superseded'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM feedback_processing_quarantine old_failure
+           JOIN feedback_processing_jobs replay
+             ON replay.replay_of_failure_id = old_failure.failure_id
+           WHERE old_failure.job_id = job.id
+         )
+       ORDER BY job.created_at DESC, job.id DESC
+       LIMIT 1
+     ) j ON true
+
+     LEFT JOIN LATERAL (
+       SELECT attempt.error_code, attempt.retry_at
+       FROM feedback_processing_attempts attempt
+       WHERE attempt.job_id = j.id
+       ORDER BY attempt.attempt DESC
+       LIMIT 1
+     ) a ON true
+
+     LEFT JOIN feedback_processing_quarantine q
+       ON q.job_id = j.id
+
+     WHERE f.workspace_id = $1 AND f.id = $2`,
+      [workspaceId, feedbackId, PROCESSOR_VERSION],
+    )) as Array<{
+      feedback_id: string;
+      content_revision: number;
+      status: ProcessingStatus | null;
+      attempt: number | null;
+      word_count: number | null;
+      character_count: number | null;
+      error_code: string | null;
+      retry_at: Date | null;
+      failure_id: string | null;
+      has_active_job: boolean;
+    }>;
+
+    const row = rows[0];
+
+    if (!row) {
+      throw new NotFoundException('Feedback not found');
+    }
+
+    const status = row.status ?? 'not_started';
+
+    const canReplay =
+      membership.role === 'editor' &&
+      status === 'failed' &&
+      row.failure_id !== null &&
+      !row.has_active_job;
+
+    return {
+      feedbackId: row.feedback_id,
+      contentRevision: row.content_revision,
+      status,
+      attempt: row.attempt,
+      wordCount: status === 'completed' ? row.word_count : null,
+      characterCount: status === 'completed' ? row.character_count : null,
+      errorCode:
+        status === 'failed' || status === 'retrying' ? row.error_code : null,
+      retryAt:
+        status === 'retrying' ? (row.retry_at?.toISOString() ?? null) : null,
+      failureId: canReplay ? row.failure_id : null,
+      canReplay,
+    };
   }
 
   async replayProcessing(

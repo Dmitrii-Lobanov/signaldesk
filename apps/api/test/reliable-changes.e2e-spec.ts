@@ -75,6 +75,126 @@ describe('Reliable feedback changes (e2e)', () => {
     };
   }
 
+  it('returns pending processing status for newly created feedback', async () => {
+    const created = await create(`Pending ${randomUUID()}`);
+    const feedbackId = created.body.id as string;
+
+    const response = await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${feedbackId}/processing`)
+      .set('Cookie', editorCookie)
+      .expect(200);
+
+    expect(response.body).toMatchObject({
+      feedbackId,
+      contentRevision: 1,
+      status: 'pending',
+      attempt: 1,
+      wordCount: null,
+      characterCount: null,
+      failureId: null,
+      canReplay: false,
+    });
+  });
+
+  it('allows only editors to replay a quarantined failure', async () => {
+    const failure = await createFailedProcessingJob();
+    const url = `${feedbackUrl}/${failure.feedbackId}/processing`;
+
+    const editor = await request(app.getHttpServer())
+      .get(url)
+      .set('Cookie', editorCookie)
+      .expect(200);
+
+    expect(editor.body).toMatchObject({
+      status: 'failed',
+      attempt: 5,
+      failureId: failure.failureId,
+      errorCode: 'PROCESSING_TEMPORARILY_UNAVAILABLE',
+      canReplay: true,
+    });
+
+    const viewer = await request(app.getHttpServer())
+      .get(url)
+      .set('Cookie', viewerCookie)
+      .expect(200);
+
+    expect(viewer.body).toMatchObject({
+      status: 'failed',
+      failureId: null,
+      canReplay: false,
+    });
+  });
+
+  it('shows the replay job instead of the original failure', async () => {
+    const failure = await createFailedProcessingJob();
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', editorCookie)
+      .send({
+        failureId: failure.failureId,
+        requestKey: randomUUID(),
+      })
+      .expect(201);
+
+    const response = await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${failure.feedbackId}/processing`)
+      .set('Cookie', editorCookie)
+      .expect(200);
+
+    expect(response.body).toMatchObject({
+      status: 'pending',
+      attempt: 1,
+      errorCode: null,
+      failureId: null,
+      canReplay: false,
+    });
+  });
+
+  it('hides old processing failures after a content edit', async () => {
+    const failure = await createFailedProcessingJob();
+
+    await request(app.getHttpServer())
+      .patch(`${feedbackUrl}/${failure.feedbackId}`)
+      .set('Cookie', editorCookie)
+      .send({
+        content: `New revision ${randomUUID()}`,
+        expectedVersion: 1,
+      })
+      .expect(200);
+
+    const response = await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${failure.feedbackId}/processing`)
+      .set('Cookie', editorCookie)
+      .expect(200);
+
+    expect(response.body).toMatchObject({
+      contentRevision: 2,
+      status: 'pending',
+      failureId: null,
+      canReplay: false,
+    });
+  });
+
+  it('protects processing status across workspaces', async () => {
+    const created = await create(`Protected ${randomUUID()}`);
+    const feedbackId = created.body.id as string;
+
+    await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${feedbackId}/processing`)
+      .expect(401);
+
+    await request(app.getHttpServer())
+      .get(`${otherFeedbackUrl}/${feedbackId}/processing`)
+      .set('Cookie', editorCookie)
+      .expect(403);
+
+    await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${randomUUID()}/processing`)
+      .set('Cookie', editorCookie)
+      .expect(404);
+  });
+
   it('creates one replay job for concurrent duplicate requests', async () => {
     const failure = await createFailedProcessingJob();
 
