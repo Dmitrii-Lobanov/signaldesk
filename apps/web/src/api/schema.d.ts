@@ -132,6 +132,22 @@ export interface paths {
     patch: operations["FeedbackController_updateClassification"];
     trace?: never;
   };
+  "/workspaces/{workspaceId}/feedback/{feedbackId}/processing/history": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get: operations["FeedbackController_getProcessingHistory"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/workspaces/{workspaceId}/feedback/{feedbackId}/processing": {
     parameters: {
       query?: never;
@@ -267,6 +283,30 @@ export interface components {
       tagIds: string[];
       /** @example 1 */
       expectedVersion: number;
+    };
+    ProcessingAttemptResponseDto: {
+      attempt: number;
+      errorCode: string;
+      /** Format: date-time */
+      failedAt: string;
+      /** Format: date-time */
+      retryAt: string | null;
+    };
+    ProcessingHistoryResponseDto: {
+      contentRevision: number;
+      /** @enum {string} */
+      status:
+        | "pending"
+        | "processing"
+        | "retrying"
+        | "completed"
+        | "failed"
+        | "superseded";
+      attempt: number;
+      isReplay: boolean;
+      /** Format: date-time */
+      createdAt: string;
+      failedAttempts: components["schemas"]["ProcessingAttemptResponseDto"][];
     };
     ProcessingStatusResponseDto: {
       /** Format: uuid */
@@ -764,6 +804,56 @@ export interface operations {
       };
       /** @description Feedback changed since it was loaded */
       409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  FeedbackController_getProcessingHistory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        workspaceId: string;
+        feedbackId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ProcessingHistoryResponseDto"][];
+        };
+      };
+      /** @description Invalid UUID */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Sign-in required */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Workspace access denied */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Feedback not found */
+      404: {
         headers: {
           [name: string]: unknown;
         };

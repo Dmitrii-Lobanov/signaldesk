@@ -29,6 +29,11 @@ import type {
   ProcessingStatus,
   ProcessingStatusResponseDto,
 } from './dto/processing-status-response.dto.js';
+import type {
+  ProcessingAttemptResponseDto,
+  ProcessingHistoryResponseDto,
+  ProcessingHistoryStatus,
+} from './dto/processing-history-response.dto.js';
 
 @Injectable()
 export class FeedbackService {
@@ -442,6 +447,61 @@ export class FeedbackService {
         JSON.stringify(after),
       ],
     );
+  }
+
+  async getProcessingHistory(
+    workspaceId: string,
+    userId: string,
+    feedbackId: string,
+  ): Promise<ProcessingHistoryResponseDto[]> {
+    await this.detail(workspaceId, userId, feedbackId);
+
+    const rows = (await this.dataSource.query(
+      `SELECT
+       j.content_revision,
+       j.status,
+       j.attempt,
+       j.replay_of_failure_id IS NOT NULL AS is_replay,
+       j.created_at,
+       COALESCE(
+         (
+           SELECT jsonb_agg(
+             jsonb_build_object(
+               'attempt', a.attempt,
+               'errorCode', a.error_code,
+               'failedAt', a.failed_at,
+               'retryAt', a.retry_at
+             )
+             ORDER BY a.attempt DESC
+           )
+           FROM feedback_processing_attempts a
+           WHERE a.job_id = j.id
+         ),
+         '[]'::jsonb
+       ) AS failed_attempts
+     FROM feedback_processing_jobs j
+     WHERE j.workspace_id = $1
+       AND j.feedback_id = $2
+     ORDER BY j.created_at DESC, j.id DESC
+     LIMIT 50`,
+      [workspaceId, feedbackId],
+    )) as Array<{
+      content_revision: number;
+      status: ProcessingHistoryStatus;
+      attempt: number;
+      is_replay: boolean;
+      created_at: Date;
+      failed_attempts: ProcessingAttemptResponseDto[];
+    }>;
+
+    return rows.map((row) => ({
+      contentRevision: row.content_revision,
+      status: row.status,
+      attempt: row.attempt,
+      isReplay: row.is_replay,
+      createdAt: row.created_at.toISOString(),
+      failedAttempts: row.failed_attempts,
+    }));
   }
 
   async getProcessingStatus(

@@ -171,15 +171,21 @@ async function createFeedbackFixture(): Promise<FeedbackFixture> {
 
 export function useFeedbackFixture(
   assign: (fixture: FeedbackFixture) => void,
+  scope: 'suite' | 'test' = 'suite',
 ): void {
   let fixture: FeedbackFixture | undefined;
 
-  beforeAll(async () => {
+  const setup = scope === 'test' ? beforeEach : beforeAll;
+  const teardown = scope === 'test' ? afterEach : afterAll;
+
+  setup(async () => {
     fixture = await createFeedbackFixture();
     assign(fixture);
   });
 
-  afterAll(async () => {
-    await fixture?.close();
+  teardown(async () => {
+    const current = fixture;
+    fixture = undefined;
+    await current?.close();
   });
 }

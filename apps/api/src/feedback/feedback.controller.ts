@@ -38,6 +38,7 @@ import {
   ReplayProcessingResponseDto,
 } from './dto/replay-processing.dto.js';
 import { ProcessingStatusResponseDto } from './dto/processing-status-response.dto.js';
+import { ProcessingHistoryResponseDto } from './dto/processing-history-response.dto.js';
 
 @ApiTags('feedback')
 @UseGuards(FeedbackRateLimitGuard)
@@ -120,6 +121,27 @@ export class FeedbackController {
       session.user.id,
       feedbackId,
       dto,
+    );
+  }
+
+  @Get(':feedbackId/processing/history')
+  @ApiOkResponse({
+    type: ProcessingHistoryResponseDto,
+    isArray: true,
+  })
+  @ApiBadRequestResponse({ description: 'Invalid UUID' })
+  @ApiUnauthorizedResponse({ description: 'Sign-in required' })
+  @ApiForbiddenResponse({ description: 'Workspace access denied' })
+  @ApiNotFoundResponse({ description: 'Feedback not found' })
+  getProcessingHistory(
+    @Param('workspaceId', new ParseUUIDPipe()) workspaceId: string,
+    @Param('feedbackId', new ParseUUIDPipe()) feedbackId: string,
+    @Session() session: UserSession,
+  ) {
+    return this.feedbackService.getProcessingHistory(
+      workspaceId,
+      session.user.id,
+      feedbackId,
     );
   }
 

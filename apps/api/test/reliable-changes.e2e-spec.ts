@@ -27,7 +27,7 @@ describe('Reliable feedback changes (e2e)', () => {
       viewerCookie,
       editorEmail,
     } = fixture);
-  });
+  }, 'test');
 
   async function create(content: string, requestKey?: string) {
     return request(app.getHttpServer())
@@ -74,6 +74,119 @@ describe('Reliable feedback changes (e2e)', () => {
       url: `${feedbackUrl}/${feedbackId}/processing/replay`,
     };
   }
+
+  it('returns processing history for newly created feedback', async () => {
+    const created = await create(`History ${randomUUID()}`);
+    const feedbackId = created.body.id as string;
+
+    const response = await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${feedbackId}/processing/history`)
+      .set('Cookie', editorCookie)
+      .expect(200);
+
+    expect(response.body).toHaveLength(1);
+
+    expect(response.body).toEqual([
+      expect.objectContaining({
+        contentRevision: 1,
+        status: 'pending',
+        attempt: 1,
+        isReplay: false,
+        failedAttempts: [],
+      }),
+    ]);
+  });
+
+  it('returns failed attempts in descending order', async () => {
+    const failure = await createFailedProcessingJob();
+
+    await database.query(
+      `INSERT INTO feedback_processing_attempts
+       (event_id, job_id, attempt, error_code, retry_at)
+     VALUES ($1, $2, 4, $3, now() + interval '10 minutes')`,
+      [randomUUID(), failure.jobId, 'PROCESSING_TEMPORARILY_UNAVAILABLE'],
+    );
+
+    const response = await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${failure.feedbackId}/processing/history`)
+      .set('Cookie', viewerCookie)
+      .expect(200);
+
+    expect(response.body).toHaveLength(1);
+
+    expect(response.body).toEqual([
+      expect.objectContaining({
+        status: 'failed',
+        attempt: 5,
+        isReplay: false,
+        failedAttempts: [
+          expect.objectContaining({
+            attempt: 5,
+            errorCode: 'PROCESSING_TEMPORARILY_UNAVAILABLE',
+            retryAt: null,
+          }),
+          expect.objectContaining({
+            attempt: 4,
+            errorCode: 'PROCESSING_TEMPORARILY_UNAVAILABLE',
+            retryAt: expect.any(String),
+          }),
+        ],
+      }),
+    ]);
+  });
+
+  it('preserves original failure history after replay', async () => {
+    const failure = await createFailedProcessingJob();
+
+    await request(app.getHttpServer())
+      .post(failure.url)
+      .set('Cookie', editorCookie)
+      .send({
+        failureId: failure.failureId,
+        requestKey: randomUUID(),
+      })
+      .expect(201);
+
+    const response = await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${failure.feedbackId}/processing/history`)
+      .set('Cookie', editorCookie)
+      .expect(200);
+
+    expect(response.body).toHaveLength(2);
+
+    expect(response.body).toEqual([
+      expect.objectContaining({
+        status: 'pending',
+        attempt: 1,
+        isReplay: true,
+        failedAttempts: [],
+      }),
+      expect.objectContaining({
+        status: 'failed',
+        attempt: 5,
+        isReplay: false,
+      }),
+    ]);
+  });
+
+  it('protects processing history across workspaces', async () => {
+    const created = await create(`Protected history ${randomUUID()}`);
+    const feedbackId = created.body.id as string;
+
+    await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${feedbackId}/processing/history`)
+      .expect(401);
+
+    await request(app.getHttpServer())
+      .get(`${otherFeedbackUrl}/${feedbackId}/processing/history`)
+      .set('Cookie', editorCookie)
+      .expect(403);
+
+    await request(app.getHttpServer())
+      .get(`${feedbackUrl}/${randomUUID()}/processing/history`)
+      .set('Cookie', editorCookie)
+      .expect(404);
+  });
 
   it('returns pending processing status for newly created feedback', async () => {
     const created = await create(`Pending ${randomUUID()}`);
