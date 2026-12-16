@@ -134,6 +134,45 @@ HTTPS, rolled back, and restored using documented procedures.
 Completion: manually captured feedback passes through a durable
 background workflow with inspectable processing status.
 
+## Epic 4.1 — Introduce real-time processing updates
+
+Goal: deliver processing status changes to connected users with
+low latency while preserving the existing recovery guarantees.
+
+### Baseline
+
+Epic 4 uses authenticated polling to refresh active processing jobs.
+Polling provides a working baseline and remains available as a
+fallback during streaming failures.
+
+### Implementation
+
+- [ ] Record the architectural decision for SSE and notification delivery.
+- [ ] Measure baseline polling request volume and update latency.
+- [ ] Implement PostgreSQL LISTEN/NOTIFY for committed state changes.
+- [ ] Implement a dedicated NestJS PostgreSQL notification listener.
+- [ ] Expose an authenticated, workspace-scoped SSE endpoint.
+- [ ] Enforce workspace authorization and session expiration.
+- [ ] Implement browser EventSource integration.
+- [ ] Reconcile processing state after connection and reconnection.
+- [ ] Implement automatic polling fallback during streaming failures.
+- [ ] Support connection cleanup and graceful shutdown.
+- [ ] Configure and verify reverse-proxy streaming behavior.
+- [ ] Test disconnected clients and multiple API instances.
+- [ ] Compare request volume, resource consumption and update latency.
+- [ ] Document operational limits and deployment behavior.
+
+### Completion criteria
+
+Connected users receive processing updates without manual refresh.
+
+Missed notifications are recovered from authoritative API state.
+
+Streaming failures do not prevent feedback capture, processing,
+inspection or authorized recovery.
+
+Workspace isolation is preserved across all subscriptions.
+
 ## Epic 5 — Add webhook ingestion and integrations
 
 - [ ] Define a source-neutral incoming feedback format.

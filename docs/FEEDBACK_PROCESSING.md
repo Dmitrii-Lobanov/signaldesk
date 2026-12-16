@@ -65,7 +65,79 @@ separate in code so it can be deployed independently later.
 - Display feedback and processing state.
 - Show failure summaries and attempt history in Activity.
 - Permit recovery actions only through authorized API operations.
-- Use page refresh initially; live updates are not required.
+- Refresh active processing status automatically using polling.
+- Preserve manual refresh and existing feedback editing workflows.
+- Introduce server-sent events in Epic 4.1 after verifying the
+  polling baseline.
+
+  ## Processing status delivery
+
+### Epic 4 — Polling baseline
+
+The feedback detail page retrieves processing status through the
+authenticated processing status endpoint.
+
+Active processing jobs are refreshed approximately every five seconds.
+
+Polling behavior:
+
+- Poll pending, processing and retrying jobs.
+- Stop polling completed jobs.
+- Stop polling failed jobs and preserve manual refresh.
+- Pause polling while the browser tab is hidden.
+- Refresh when the browser tab becomes visible.
+- Avoid overlapping automatic requests.
+- Preserve unsaved feedback and classification drafts.
+- Retain the last known state during temporary API failures.
+
+### Epic 4.1 — Server-sent events
+
+Introduce an authenticated workspace-level SSE connection for
+server-to-client notifications.
+
+PostgreSQL remains the authoritative source of processing state.
+
+The planned notification flow is:
+
+1. A worker commits a processing state transition.
+2. PostgreSQL delivers a notification after transaction commit.
+3. NestJS receives the notification through a dedicated listener.
+4. Authorized subscribers receive a lightweight SSE event.
+5. The frontend retrieves the current state from the existing API.
+
+Notifications contain only the identifiers and metadata required
+for state reconciliation.
+
+Raw feedback, credentials, internal errors and provider responses
+must never be included in notification payloads.
+
+### Reliability boundary
+
+Notifications are transient and may be missed during disconnection.
+
+The frontend retrieves authoritative state when connecting,
+reconnecting or recovering from a streaming interruption.
+
+Polling remains available when streaming is unavailable.
+
+Periodic reconciliation must prevent permanently stale state
+after missed notifications.
+
+The transactional outbox, RabbitMQ delivery, processing receipts,
+retry policy and quarantine guarantees remain independent of SSE.
+
+### Future event consumers
+
+The workspace event stream may later support:
+
+- Webhook feedback ingestion.
+- Feedback edits.
+- Classification changes.
+- Processing completion and failure.
+- AI suggestion availability.
+
+Each additional event type requires explicit authorization and
+acceptance criteria.
 
 ## Persistence boundary
 

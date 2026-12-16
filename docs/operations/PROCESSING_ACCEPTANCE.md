@@ -280,6 +280,80 @@ Pending work recovers without duplicate committed effects.
 
 This scenario does not simulate permanent disk loss.
 
+## A19 — Automatic processing status refresh
+
+Scope: Epic 4.
+
+1. Stop the processing worker.
+2. Capture feedback through the web application.
+3. Open its detail page.
+4. Verify that pending status is visible.
+5. Verify that automatic polling occurs.
+6. Restart the processing worker.
+7. Verify that completed status appears without manual refresh.
+8. Verify that automatic polling stops after completion.
+9. Verify that hidden browser tabs pause polling.
+10. Verify that unsaved editing drafts remain unchanged.
+
+Pass: processing state remains accurate without requiring manual
+page reloads or losing unsaved user input.
+
+## A20 — Real-time processing notifications
+
+Scope: Epic 4.1.
+
+1. Establish an authenticated SSE connection.
+2. Capture feedback and complete processing.
+3. Verify that the browser receives a notification.
+4. Verify that the browser retrieves current processing state.
+5. Verify that completed status becomes visible.
+
+Target: a processing transition becomes visible within two seconds
+under normal local test conditions.
+
+Pass: active streaming delivers updates without continuous
+five-second polling.
+
+## A21 — Streaming interruption and recovery
+
+Scope: Epic 4.1.
+
+1. Establish an SSE connection.
+2. Interrupt the connection.
+3. Complete processing during the interruption.
+4. Restore connectivity.
+5. Verify that the client reconciles missed state changes.
+6. Verify that polling fallback works during prolonged interruptions.
+7. Verify that normal streaming resumes without duplicate subscriptions.
+
+Pass: missed notifications do not leave permanently stale UI state.
+
+## A22 — Streaming authorization
+
+Scope: Epic 4.1.
+
+1. Attempt an unauthenticated subscription.
+2. Attempt a subscription to an unauthorized workspace.
+3. Establish an authorized subscription.
+4. Generate events in another workspace.
+5. Revoke membership or expire the session.
+6. Verify that unauthorized delivery stops.
+
+Pass: clients receive only authorized notifications.
+
+## A23 — Multiple API instances
+
+Scope: Epic 4.1.
+
+1. Start two API instances connected to the same database.
+2. Connect separate authenticated clients to each instance.
+3. Commit a processing state change.
+4. Verify that authorized clients on both instances receive updates.
+5. Restart one instance and verify recovery.
+
+Pass: notification delivery and reconciliation work across API
+instances without requiring sticky sessions.
+
 ## Timing and capacity
 
 Before implementation verification, record:
