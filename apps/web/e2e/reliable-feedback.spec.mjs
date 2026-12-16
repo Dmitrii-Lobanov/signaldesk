@@ -308,6 +308,58 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     },
   ]);
 
+  // Simulate an exhausted processing job for the current revision.
+  const failureId = randomUUID();
+
+  const failedJob = await pool.query(
+    `UPDATE feedback_processing_jobs j
+     SET status = 'failed', attempt = 5
+     FROM feedback f
+     WHERE j.feedback_id = f.id
+       AND f.id = $1
+       AND j.content_revision = f.content_revision
+       AND j.status = 'pending'
+     RETURNING j.id`,
+    [createdFeedbackId],
+  );
+
+  expect(failedJob.rowCount).toBe(1);
+
+  const failedJobId = failedJob.rows[0].id;
+
+  await pool.query(
+    `INSERT INTO feedback_processing_attempts
+       (event_id, job_id, attempt, error_code, failure_id)
+     VALUES ($1, $2, 5, $3, $4)`,
+    [
+      randomUUID(),
+      failedJobId,
+      "PROCESSING_TEMPORARILY_UNAVAILABLE",
+      failureId,
+    ],
+  );
+
+  await pool.query(
+    `INSERT INTO feedback_processing_quarantine
+       (failure_id, event_id, job_id)
+     VALUES ($1, $2, $3)`,
+    [failureId, randomUUID(), failedJobId],
+  );
+
+  await page.reload();
+
+  const processingPanel = page.locator(
+    'section[aria-labelledby="processing-heading"]',
+  );
+
+  await expect(processingPanel.getByText("Needs attention")).toBeVisible();
+
+  await expect(
+    processingPanel.getByRole("button", {
+      name: "Retry processing",
+    }),
+  ).toBeVisible();
+
   // A viewer can inspect the result and actor, but cannot edit it.
   const viewerContext = await browser.newContext();
   try {
@@ -331,6 +383,18 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
       viewerPage.getByRole("button", { name: "Save edit" }),
     ).toHaveCount(0);
 
+    const viewerProcessing = viewerPage.locator(
+      'section[aria-labelledby="processing-heading"]',
+    );
+
+    await expect(viewerProcessing.getByText("Needs attention")).toBeVisible();
+
+    await expect(
+      viewerProcessing.getByRole("button", {
+        name: "Retry processing",
+      }),
+    ).toHaveCount(0);
+
     const viewerClassification = viewerPage.locator(
       'section[aria-labelledby="classification-heading"]',
     );
@@ -348,4 +412,39 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   } finally {
     await viewerContext.close();
   }
+
+  await processingPanel
+    .getByRole("button", { name: "Retry processing" })
+    .click();
+
+  await expect(
+    processingPanel.getByText("Pending", { exact: true }),
+  ).toBeVisible();
+
+  await expect(
+    processingPanel.getByRole("button", {
+      name: "Retry processing",
+    }),
+  ).toHaveCount(0);
+
+  const replayJobs = await pool.query(
+    `SELECT id, status, attempt
+     FROM feedback_processing_jobs
+     WHERE replay_of_failure_id = $1`,
+    [failureId],
+  );
+
+  expect(replayJobs.rowCount).toBe(1);
+  expect(replayJobs.rows[0].status).toBe("pending");
+  expect(replayJobs.rows[0].attempt).toBe(1);
+
+  const replayAudit = await pool.query(
+    `SELECT actor_user_id
+     FROM audit_events
+     WHERE feedback_id = $1
+       AND action = 'feedback.processing_replayed'`,
+    [createdFeedbackId],
+  );
+
+  expect(replayAudit.rows).toEqual([{ actor_user_id: editorUserId }]);
 });

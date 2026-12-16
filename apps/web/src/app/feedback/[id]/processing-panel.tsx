@@ -1,8 +1,9 @@
 "use client";
 
-import { useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { ProcessingStatus } from "../../../api/feedback";
+import { replayFeedbackProcessing } from "../../actions";
 import styles from "../../page.module.css";
 
 type Props = {
@@ -17,6 +18,79 @@ const statusLabels: Record<ProcessingStatus["status"], string> = {
   completed: "Completed",
   failed: "Needs attention",
 };
+
+type RetryProcessingProps = {
+  feedbackId: string;
+  failureId: string;
+};
+
+function RetryProcessing({ feedbackId, failureId }: RetryProcessingProps) {
+  const router = useRouter();
+  const requestKey = useRef<string | null>(null);
+  const submitting = useRef(false);
+
+  const [isPending, startTransition] = useTransition();
+  const [submitted, setSubmitted] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  function handleRetry() {
+    if (submitting.current || submitted) return;
+
+    submitting.current = true;
+    setError(null);
+
+    requestKey.current ??= crypto.randomUUID();
+
+    const key = requestKey.current;
+
+    startTransition(async () => {
+      try {
+        const result = await replayFeedbackProcessing(
+          feedbackId,
+          failureId,
+          key,
+        );
+
+        if (!result.success) {
+          setError(result.message);
+          return;
+        }
+
+        setSubmitted(true);
+        router.refresh();
+      } catch {
+        setError("Could not confirm the retry. Please try again.");
+      } finally {
+        submitting.current = false;
+      }
+    });
+  }
+
+  return (
+    <div className={styles.processingRetry}>
+      <button
+        type="button"
+        className={styles.processingRetryButton}
+        onClick={handleRetry}
+        disabled={isPending || submitted}
+      >
+        {isPending
+          ? "Requesting retry…"
+          : submitted
+            ? "Retry requested"
+            : "Retry processing"}
+      </button>
+
+      {error && (
+        <p role="alert" className={styles.processingRetryError}>
+          {error}
+        </p>
+      )}
+
+      {submitted && <p role="status">Processing retry requested.</p>}
+    </div>
+  );
+}
 
 export function ProcessingPanel({ processing }: Props) {
   const router = useRouter();
@@ -113,6 +187,16 @@ export function ProcessingPanel({ processing }: Props) {
               and available.
             </p>
           )}
+
+          {processing.status === "failed" &&
+            processing.canReplay &&
+            processing.failureId && (
+              <RetryProcessing
+                key={processing.failureId}
+                feedbackId={processing.feedbackId}
+                failureId={processing.failureId}
+              />
+            )}
         </>
       )}
 

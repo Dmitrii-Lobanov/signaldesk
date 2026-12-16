@@ -361,3 +361,108 @@ export async function requestClassificationSuggestion(
     };
   }
 }
+
+export async function replayFeedbackProcessing(
+  feedbackId: string,
+  failureId: string,
+  requestKey: string,
+): Promise<{
+  success: boolean;
+  message: string;
+}> {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+  if (
+    ![feedbackId, failureId, requestKey].every(
+      (value) => typeof value === "string" && uuid.test(value),
+    )
+  ) {
+    return {
+      success: false,
+      message: "Invalid processing retry request.",
+    };
+  }
+
+  const cookie = (await headers()).get("cookie");
+
+  if (!cookie) {
+    return {
+      success: false,
+      message: "Please sign in again.",
+    };
+  }
+
+  try {
+    const apiBaseUrl = process.env.API_BASE_URL ?? "http://localhost:3001";
+
+    const response = await fetch(
+      `${apiBaseUrl}/workspaces/${workspaceId}/feedback/${feedbackId}/processing/replay`,
+      {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          failureId,
+          requestKey,
+        }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+
+    if (response.ok) {
+      return {
+        success: true,
+        message: "Processing retry requested.",
+      };
+    }
+
+    if (response.status === 401) {
+      return {
+        success: false,
+        message: "Your session has expired. Please sign in again.",
+      };
+    }
+
+    if (response.status === 403) {
+      return {
+        success: false,
+        message: "You do not have permission to retry processing.",
+      };
+    }
+
+    if (response.status === 404) {
+      return {
+        success: false,
+        message: "This processing failure is no longer available.",
+      };
+    }
+
+    if (response.status === 409) {
+      return {
+        success: false,
+        message: "Processing has already changed. Refresh the status.",
+      };
+    }
+
+    if (response.status === 429) {
+      return {
+        success: false,
+        message: rateLimitMessage(response),
+      };
+    }
+
+    return {
+      success: false,
+      message: "Could not request processing. Please try again.",
+    };
+  } catch {
+    return {
+      success: false,
+      message:
+        "Could not confirm the retry. Please try again or refresh the status.",
+    };
+  }
+}
