@@ -1,9 +1,9 @@
 "use client";
 
-import { useRef, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type { ProcessingStatus } from "../../../api/feedback";
-import { replayFeedbackProcessing } from "../../actions";
+import { fetchProcessingStatus, replayFeedbackProcessing } from "../../actions";
 import styles from "../../page.module.css";
 
 type Props = {
@@ -92,16 +92,108 @@ function RetryProcessing({ feedbackId, failureId }: RetryProcessingProps) {
   );
 }
 
-export function ProcessingPanel({ processing }: Props) {
+const POLLING_INTERVAL_MS = 5000;
+
+function shouldPoll(processing: ProcessingStatus | null): boolean {
+  if (!processing) return false;
+
+  return (
+    processing.status === "pending" ||
+    processing.status === "processing" ||
+    processing.status === "retrying"
+  );
+}
+
+export function ProcessingPanel({ processing: initialProcessing }: Props) {
   const router = useRouter();
+
+  const [processing, setProcessing] = useState<ProcessingStatus | null>(
+    initialProcessing,
+  );
+
+  const [previousProcessing, setPreviousProcessing] =
+    useState(initialProcessing);
+
   const [isRefreshing, startTransition] = useTransition();
+  const [refreshFailed, setRefreshFailed] = useState(false);
+
+  if (initialProcessing !== previousProcessing) {
+    setPreviousProcessing(initialProcessing);
+    setProcessing(initialProcessing);
+    setRefreshFailed(false);
+  }
+
+  const feedbackId = processing?.feedbackId;
+  const pollingEnabled = shouldPoll(processing);
+
+  useEffect(() => {
+    if (!pollingEnabled || !feedbackId) return;
+
+    let disposed = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function scheduleNext() {
+      if (disposed || document.hidden) return;
+
+      clearTimeout(timer);
+      timer = setTimeout(poll, POLLING_INTERVAL_MS);
+    }
+
+    async function poll() {
+      if (disposed || document.hidden || inFlight) return;
+
+      inFlight = true;
+
+      try {
+        const latest = await fetchProcessingStatus(feedbackId!);
+
+        if (disposed) return;
+
+        if (latest) {
+          setProcessing(latest);
+          setRefreshFailed(false);
+
+          if (!shouldPoll(latest)) return;
+        } else {
+          setRefreshFailed(true);
+        }
+      } catch {
+        if (!disposed) {
+          setRefreshFailed(true);
+        }
+      } finally {
+        inFlight = false;
+      }
+
+      scheduleNext();
+    }
+
+    function handleVisibilityChange() {
+      clearTimeout(timer);
+
+      if (!document.hidden && !inFlight) {
+        void poll();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    scheduleNext();
+
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [feedbackId, pollingEnabled, initialProcessing]);
 
   function refreshStatus() {
     startTransition(() => {
       router.refresh();
     });
   }
-
   return (
     <section aria-labelledby="processing-heading" aria-busy={isRefreshing}>
       <div className={styles.processingHeader}>
@@ -198,6 +290,24 @@ export function ProcessingPanel({ processing }: Props) {
               />
             )}
         </>
+      )}
+
+      {pollingEnabled && !refreshFailed && (
+        <p className={styles.processingAutoRefresh}>
+          Status updates automatically every 5 seconds.
+        </p>
+      )}
+
+      {pollingEnabled && refreshFailed && (
+        <p role="status" className={styles.processingAutoRefresh}>
+          Couldn’t refresh processing status. Retrying automatically.
+        </p>
+      )}
+
+      {processing?.status === "failed" && !processing.canReplay && (
+        <p className={styles.processingAutoRefresh}>
+          Refresh the status to check for available recovery actions.
+        </p>
       )}
 
       <button

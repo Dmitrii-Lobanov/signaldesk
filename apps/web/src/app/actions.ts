@@ -3,6 +3,7 @@
 import { headers } from "next/headers";
 import type {
   ClassificationSuggestion,
+  ProcessingStatus,
   UpdateFeedbackClassification,
 } from "../api/feedback";
 
@@ -464,5 +465,40 @@ export async function replayFeedbackProcessing(
       message:
         "Could not confirm the retry. Please try again or refresh the status.",
     };
+  }
+}
+
+export async function fetchProcessingStatus(
+  feedbackId: string,
+): Promise<ProcessingStatus | null> {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+  if (typeof feedbackId !== "string" || !uuid.test(feedbackId)) {
+    return null;
+  }
+
+  const cookie = (await headers()).get("cookie");
+
+  if (!cookie) return null;
+
+  try {
+    const apiBaseUrl = process.env.API_BASE_URL ?? "http://localhost:3001";
+
+    const response = await fetch(
+      `${apiBaseUrl}/workspaces/${workspaceId}/feedback/${feedbackId}/processing`,
+      {
+        headers: {
+          Cookie: cookie,
+        },
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+
+    if (!response.ok) return null;
+
+    return (await response.json()) as ProcessingStatus;
+  } catch {
+    return null;
   }
 }

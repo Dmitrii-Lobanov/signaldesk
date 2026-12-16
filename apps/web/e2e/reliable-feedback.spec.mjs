@@ -447,4 +447,39 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   );
 
   expect(replayAudit.rows).toEqual([{ actor_user_id: editorUserId }]);
+
+  // Simulate the worker completing the replay.
+  await pool.query(
+    `UPDATE feedback_processing_jobs
+     SET status = 'completed',
+         result = $2::jsonb
+     WHERE id = $1`,
+    [
+      replayJobs.rows[0].id,
+      JSON.stringify({
+        processorVersion: "feedback-normalization-v1",
+        wordCount: 8,
+        characterCount: 42,
+      }),
+    ],
+  );
+
+  // The panel should refresh without a manual button click.
+  await expect(
+    processingPanel.getByText("Completed", { exact: true }),
+  ).toBeVisible({ timeout: 15000 });
+
+  await expect(processingPanel.getByText("8", { exact: true })).toBeVisible();
+
+  await expect(processingPanel.getByText("42", { exact: true })).toBeVisible();
+
+  await expect(
+    processingPanel.getByText("Status updates automatically every 5 seconds."),
+  ).toHaveCount(0);
+
+  await expect(
+    processingPanel.getByRole("button", {
+      name: "Retry processing",
+    }),
+  ).toHaveCount(0);
 });
