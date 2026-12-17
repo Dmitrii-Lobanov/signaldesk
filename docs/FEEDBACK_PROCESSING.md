@@ -713,3 +713,100 @@ and verification.
 Temporary crash instrumentation was removed after verification.
 
 Result: PARTIAL PASS.
+
+## Durable processing lease verification
+
+Verified locally on 2026-12-17 using PostgreSQL, RabbitMQ,
+the continuous outbox relay, processing worker and web interface.
+
+### Objective
+
+Verify that workers establish durable ownership of processing jobs
+before calculating results and release ownership atomically upon
+successful completion.
+
+### Test configuration
+
+- Lease schema migration: 1792300000000.
+- Processing lease duration: 30 seconds.
+- Worker concurrency: one delivery at a time.
+- Temporary processing pause: 15 seconds after claim.
+- Automatic frontend polling interval: five seconds.
+- Initial processing and dead-letter queues were empty.
+
+### Normal processing
+
+Feedback content: `Durable processing lease verification`
+
+- The feedback API created a pending processing job.
+- The outbox relay published the processing event.
+- The worker claimed the job and established a processing lease.
+- The worker calculated and persisted the processing result.
+- The processing receipt was committed.
+- All lease fields were cleared upon completion.
+- RabbitMQ acknowledged the completed delivery.
+- The frontend automatically displayed completed status.
+
+Result: PASS.
+
+### Active lease observation
+
+Feedback content: `Observe active processing lease`
+
+A temporary 15-second pause was introduced after committing
+the processing claim and before calculating the result.
+
+PostgreSQL was inspected continuously during processing.
+
+| Property          | Before claim | During processing | After completion |
+| ----------------- | ------------ | ----------------- | ---------------- |
+| Status            | pending      | processing        | completed        |
+| Attempt           | 1            | 1                 | 1                |
+| Lease token       | Absent       | Present           | Absent           |
+| Lease event ID    | Absent       | Present           | Absent           |
+| Lease expiration  | Absent       | Present           | Absent           |
+| Processing result | Absent       | Absent            | Present          |
+| Receipts          | 0            | 0                 | 1                |
+
+The lease expiration countdown was observable while processing
+was paused. The frontend displayed the intermediate processing
+state and automatically refreshed after completion.
+
+Result: PASS.
+
+### Final processing state
+
+| Scenario          | Status    | Attempt | Receipts | Failures |
+| ----------------- | --------- | ------- | -------- | -------- |
+| Normal processing | completed | 1       | 1        | 0        |
+| Paused processing | completed | 1       | 1        | 0        |
+
+Both RabbitMQ queues returned to zero ready and unacknowledged
+messages.
+
+### Verified guarantees
+
+- Processing ownership is persisted before result calculation.
+- Active processing leases are observable through PostgreSQL.
+- Processing results remain absent until completion.
+- Successful completion clears all processing lease fields.
+- Each completed job retains exactly one processing receipt.
+- Normal processing does not consume additional retry attempts.
+- The frontend reflects processing state transitions automatically.
+
+### Remaining verification
+
+The following scenarios require the expired-lease recovery scheduler
+and additional failure testing:
+
+- Worker termination after committing a processing claim.
+- Durable recording of interrupted attempts.
+- Automatic recovery of abandoned processing leases.
+- Rejection of results from expired or replaced lease owners.
+- Concurrent recovery scheduler execution.
+- Retry budget enforcement across repeated worker crashes.
+
+A06 remains partially verified until interrupted-attempt recovery
+is implemented and tested.
+
+Result: PASS for normal processing and active lease observation.
