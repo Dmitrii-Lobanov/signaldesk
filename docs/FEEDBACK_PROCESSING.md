@@ -548,3 +548,72 @@ Temporary failure injection and shortened retry delays were removed
 after verification.
 
 Result: PASS.
+
+## A07 — Worker crash after commit before acknowledgement
+
+Verified locally on 2026-12-17 using PostgreSQL, RabbitMQ,
+the continuous outbox relay and the processing worker.
+
+### Objective
+
+Verify that an abrupt worker termination after committing a processing
+result but before acknowledging the RabbitMQ delivery does not cause
+duplicate processing effects.
+
+### Test configuration
+
+- Application baseline: 863956e.
+- Synthetic feedback: `Worker crash after commit verification`.
+- Initial processing queue and dead-letter queue were empty.
+- Temporary crash injection used SIGKILL immediately after the
+  PostgreSQL transaction committed and before RabbitMQ acknowledgement.
+
+### Failure injection
+
+- The relay published the processing event.
+- The worker received and processed the message.
+- PostgreSQL committed the processing result and receipt.
+- The worker terminated before acknowledging the delivery.
+- RabbitMQ detected the disconnected worker and requeued the message.
+
+### State after worker termination
+
+| Component            | Observed state |
+| -------------------- | -------------- |
+| Processing status    | completed      |
+| Processing attempt   | 1              |
+| Processing receipts  | 1              |
+| Processing result    | Persisted      |
+| Ready messages       | 1              |
+| Unacknowledged       | 0              |
+| Dead-letter messages | 0              |
+
+### Recovery verification
+
+The worker was restarted without crash injection.
+
+- RabbitMQ redelivered the original event.
+- The worker recognized the existing processing receipt.
+- The delivery was acknowledged as a duplicate.
+- The original processing result remained unchanged.
+- The original receipt timestamp remained unchanged.
+- No additional processing attempt was scheduled.
+- No duplicate processing history entry was created.
+- The frontend continued to display completed processing.
+- Both RabbitMQ queues returned to zero ready and
+  unacknowledged messages.
+
+### Verified guarantees
+
+- Committed processing results survive abrupt worker termination.
+- Unacknowledged deliveries remain recoverable.
+- Processing receipts prevent duplicate committed effects.
+- Broker redelivery does not consume an application retry attempt.
+- Processing results and receipts are committed atomically.
+
+This verification demonstrates idempotent consumption under
+at-least-once message delivery for the tested crash window.
+
+Temporary crash instrumentation was removed after verification.
+
+Result: PASS.
