@@ -469,3 +469,82 @@ terminal failure and an authenticated editor account.
   unacknowledged messages.
 
 Result: PASS.
+
+## Processing history and recovery verification
+
+Verified locally on 2026-12-17 using the SignalDesk web interface,
+PostgreSQL, RabbitMQ, the continuous outbox relay, processing worker
+and failure recorder.
+
+Controlled retryable failures were injected into the local worker.
+Retry delays were temporarily reduced to ten seconds while preserving
+the five-attempt limit.
+
+### Temporary failure recovery
+
+Feedback content: `History test temporary failure`
+
+- Attempts 1 and 2 failed with PROCESSING_TEMPORARILY_UNAVAILABLE.
+- Both failures scheduled automatic retries.
+- Attempt 3 completed successfully.
+- Processing history retained both failed attempts.
+- Failed attempts displayed failure timestamps and scheduled retry times.
+- Automatic status refresh reflected successful recovery.
+- Polling stopped after completion.
+- Manual replay was unavailable for the completed job.
+
+Result: PASS.
+
+### Exhausted retries
+
+Feedback content: `History test exhausted retries`
+
+- Attempts 1–4 failed and scheduled automatic retries.
+- Attempt 5 exhausted the retry policy.
+- The job transitioned to failed.
+- The failure recorder persisted the terminal failure.
+- Processing history displayed all five failed attempts in descending order.
+- Only attempts 1–4 displayed scheduled retry timestamps.
+- No sixth automatic attempt occurred.
+- An authorized editor could initiate manual replay.
+
+Result: PASS.
+
+### Successful manual replay
+
+The temporary failure injection was removed and the normal
+processing worker was restarted.
+
+- An editor requested replay through the web interface.
+- A new processing job was created for the same content revision.
+- The replay completed successfully on attempt 1.
+- Processing history displayed the replay above the original failed job.
+- The original job retained all five failed attempts.
+- The replay was identified separately from the original job.
+- Change history recorded the replay action and actor.
+- The retry action disappeared after successful completion.
+
+Result: PASS.
+
+### Final processing state
+
+| Scenario          | Revision | Status    | Attempt | Replay | Failed attempts |
+| ----------------- | -------- | --------- | ------- | ------ | --------------- |
+| Temporary failure | 1        | completed | 3       | No     | 2               |
+| Exhausted retries | 1        | failed    | 5       | No     | 5               |
+| Successful replay | 1        | completed | 1       | Yes    | 0               |
+
+### Verified guarantees
+
+- Successful recovery preserves historical failure information.
+- Automatic retries belong to the original processing job.
+- Manual replay creates a separate processing job.
+- Replay preserves the feedback content revision.
+- Processing history distinguishes original jobs from replays.
+- Users can inspect failed attempts without direct database access.
+- Automatic refresh reflects processing state transitions.
+
+Temporary failure injection and shortened retry delays were removed
+after verification.
+
+Result: PASS.
