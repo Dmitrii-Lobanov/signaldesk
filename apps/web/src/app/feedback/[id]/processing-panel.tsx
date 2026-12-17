@@ -151,8 +151,18 @@ export function ProcessingPanel({ processing: initialProcessing }: Props) {
         if (disposed) return;
 
         if (latest) {
+          const historyChanged =
+            latest.status !== initialProcessing?.status ||
+            latest.attempt !== initialProcessing?.attempt ||
+            latest.contentRevision !== initialProcessing?.contentRevision ||
+            latest.failureId !== initialProcessing?.failureId;
+
           setProcessing(latest);
           setRefreshFailed(false);
+
+          if (historyChanged) {
+            router.refresh();
+          }
 
           if (!shouldPoll(latest)) return;
         } else {
@@ -187,7 +197,7 @@ export function ProcessingPanel({ processing: initialProcessing }: Props) {
 
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [feedbackId, pollingEnabled, initialProcessing]);
+  }, [feedbackId, pollingEnabled, initialProcessing, router]);
 
   function refreshStatus() {
     startTransition(() => {

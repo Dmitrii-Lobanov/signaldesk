@@ -354,6 +354,26 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   await expect(processingPanel.getByText("Needs attention")).toBeVisible();
 
+  const processingHistory = page.getByRole("region", {
+    name: "Processing history",
+  });
+
+  await expect(processingHistory).toBeVisible();
+
+  await expect(
+    processingHistory.getByText("Failed", { exact: true }),
+  ).toBeVisible();
+
+  await processingHistory
+    .getByText("Failed attempts (1)", { exact: true })
+    .click();
+
+  await expect(
+    processingHistory.getByText("PROCESSING_TEMPORARILY_UNAVAILABLE", {
+      exact: true,
+    }),
+  ).toBeVisible();
+
   await expect(
     processingPanel.getByRole("button", {
       name: "Retry processing",
@@ -388,6 +408,18 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     );
 
     await expect(viewerProcessing.getByText("Needs attention")).toBeVisible();
+
+    await expect(
+      viewerPage.getByRole("region", {
+        name: "Processing history",
+      }),
+    ).toBeVisible();
+
+    await expect(
+      viewerPage
+        .getByRole("region", { name: "Processing history" })
+        .getByText("Failed", { exact: true }),
+    ).toBeVisible();
 
     await expect(
       viewerProcessing.getByRole("button", {
@@ -468,6 +500,20 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   await expect(
     processingPanel.getByText("Completed", { exact: true }),
   ).toBeVisible({ timeout: 15000 });
+
+  const latestJob = processingHistory.locator("ol > li").first();
+
+  await expect(latestJob).toContainText("Revision 2 · Replay", {
+    timeout: 15000,
+  });
+
+  await expect(latestJob.getByText("Completed", { exact: true })).toBeVisible({
+    timeout: 15000,
+  });
+
+  await expect(
+    processingHistory.getByText("Failed", { exact: true }),
+  ).toBeVisible();
 
   await expect(processingPanel.getByText("8", { exact: true })).toBeVisible();
 

@@ -555,3 +555,69 @@
     background-image: none;
   }
 }
+
+/* Processing history */
+
+.processingHistory {
+  display: grid;
+  gap: 1rem;
+  padding: 0;
+  margin: 1rem 0 0;
+  list-style: none;
+}
+
+.processingHistoryItem {
+  padding: 1rem;
+  border: 1px solid currentColor;
+  border-radius: 0.75rem;
+  border-color: color-mix(in srgb, currentColor 25%, transparent);
+}
+
+.processingHistoryHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.processingHistoryMeta {
+  margin: 0.5rem 0 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.processingBadge[data-status="superseded"] {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.processingAttempts {
+  margin-top: 1rem;
+}
+
+.processingAttempts summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.processingAttempts summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 4px;
+}
+
+.processingAttempts ol {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1rem;
+  padding-left: 1.5rem;
+}
+
+.processingAttempts p {
+  margin: 0.25rem 0;
+  font-size: 0.875rem;
+}
+
+.processingAttempts code {
+  overflow-wrap: anywhere;
+}

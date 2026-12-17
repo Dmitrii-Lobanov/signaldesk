@@ -5,6 +5,9 @@ export type FeedbackItem = components["schemas"]["FeedbackResponseDto"];
 export type ProcessingStatus =
   components["schemas"]["ProcessingStatusResponseDto"];
 
+export type ProcessingHistoryItem =
+  components["schemas"]["ProcessingHistoryResponseDto"];
+
 export type ClassificationOption =
   components["schemas"]["ClassificationOptionResponseDto"];
 

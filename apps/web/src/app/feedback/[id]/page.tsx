@@ -5,10 +5,12 @@ import type {
   AuditEvent,
   ClassificationOption,
   FeedbackClassification,
+  ProcessingHistoryItem,
   FeedbackItem,
   ProcessingStatus,
 } from "../../../api/feedback";
 import { ClassificationForm } from "./classification-form";
+import { ProcessingHistory } from "./processing-history";
 import { ProcessingPanel } from "./processing-panel";
 import { EditForm } from "./edit-form";
 import styles from "../../page.module.css";
@@ -133,6 +135,7 @@ export default async function FeedbackDetail({
     userResponse,
     historyResponse,
     processingResponse,
+    processingHistoryResponse,
   ] = await Promise.all([
     fetchApi(apiBaseUrl, `${feedbackPath}/classification`, cookie),
     fetchApi(apiBaseUrl, `${workspacePath}/product-areas`, cookie),
@@ -140,6 +143,7 @@ export default async function FeedbackDetail({
     fetchApi(apiBaseUrl, "/me", cookie),
     fetchApi(apiBaseUrl, `${feedbackPath}/history`, cookie),
     fetchApi(apiBaseUrl, `${feedbackPath}/processing`, cookie),
+    fetchApi(apiBaseUrl, `${feedbackPath}/processing/history`, cookie),
   ]);
 
   const relatedResponses = [
@@ -149,6 +153,7 @@ export default async function FeedbackDetail({
     userResponse,
     historyResponse,
     processingResponse,
+    processingHistoryResponse,
   ];
 
   if (relatedResponses.some((response) => response?.status === 401)) {
@@ -213,6 +218,11 @@ export default async function FeedbackDetail({
         .catch(() => null)) as ProcessingStatus | null)
     : null;
 
+  const processingHistory = processingHistoryResponse?.ok
+    ? ((await processingHistoryResponse.json().catch(() => null)) as
+        ProcessingHistoryItem[] | null)
+    : null;
+
   const isEditor = user.memberships.some(
     (membership) =>
       membership.workspaceId === workspaceId && membership.role === "editor",
@@ -243,6 +253,8 @@ export default async function FeedbackDetail({
         </article>
 
         <ProcessingPanel processing={processing} />
+
+        <ProcessingHistory jobs={processingHistory} />
 
         <section aria-labelledby="classification-heading">
           <h2 id="classification-heading">Classification</h2>
