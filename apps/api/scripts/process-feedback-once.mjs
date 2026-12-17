@@ -307,6 +307,15 @@ async function processDelivery(channel, message) {
     client.release();
   }
 
+  if (
+    process.env.TEST_CRASH_AFTER_COMMIT === 'true' &&
+    outcome === 'completed'
+  ) {
+    console.error(`[TEST] Crashing after commit before ACK: ${event.eventId}`);
+
+    process.kill(process.pid, 'SIGKILL');
+  }
+
   channel.ack(message);
   await channel.checkQueue(queue);
 
