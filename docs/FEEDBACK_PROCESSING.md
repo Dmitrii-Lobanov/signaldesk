@@ -617,3 +617,99 @@ at-least-once message delivery for the tested crash window.
 Temporary crash instrumentation was removed after verification.
 
 Result: PASS.
+
+## A06 — Worker crash before result commit
+
+Verified locally on 2026-12-17 using PostgreSQL, RabbitMQ,
+the continuous outbox relay and the processing worker.
+
+### Objective
+
+Verify that an abrupt worker termination before committing processing
+results does not leave partially persisted data or cause message loss.
+
+### Test configuration
+
+- Application baseline: be72dd2.
+- Synthetic feedback: `Worker crash before commit verification`.
+- Initial processing queue and dead-letter queue were empty.
+- Temporary crash injection used SIGKILL after executing the processing
+  result update and receipt insertion but before PostgreSQL COMMIT.
+
+### Failure injection
+
+- The relay published the processing event.
+- The worker received the message and began a database transaction.
+- The worker calculated the processing result.
+- The worker executed the processing job update.
+- The worker inserted the processing receipt.
+- The worker terminated before committing the transaction.
+- PostgreSQL rolled back the abandoned transaction.
+- RabbitMQ detected the disconnected worker and requeued the message.
+
+### Observed database state
+
+| Property            | Initial | After crash | After recovery |
+| ------------------- | ------- | ----------- | -------------- |
+| Processing status   | pending | pending     | completed      |
+| Processing attempt  | 1       | 1           | 1              |
+| Result persisted    | No      | No          | Yes            |
+| Processing receipts | 0       | 0           | 1              |
+| Failed attempts     | 0       | 0           | 0              |
+
+### Observed RabbitMQ state
+
+| Property                | Initial | After crash | After recovery |
+| ----------------------- | ------- | ----------- | -------------- |
+| Ready processing events | 1       | 1           | 0              |
+| Unacknowledged events   | 0       | 0           | 0              |
+| Dead-letter events      | 0       | 0           | 0              |
+
+### Recovery verification
+
+The worker was restarted without crash injection.
+
+- RabbitMQ redelivered the original event.
+- No committed processing receipt existed for the interrupted delivery.
+- The worker processed the event successfully.
+- The processing result and receipt were committed atomically.
+- The worker acknowledged the delivery with the completed outcome.
+- The frontend automatically refreshed to completed status.
+- Processing history contained exactly one processing job.
+- Both RabbitMQ queues returned to zero ready and
+  unacknowledged messages.
+
+### Verified guarantees
+
+- Uncommitted processing results do not survive worker termination.
+- Uncommitted processing receipts do not prevent subsequent recovery.
+- PostgreSQL transaction rollback preserves database consistency.
+- RabbitMQ redelivery enables recovery without message loss.
+- Successful recovery produces one committed processing result.
+- Interrupted processing does not leave the job permanently stuck.
+
+### Remaining reliability gap
+
+The current implementation relies on RabbitMQ redelivery to recover
+from abrupt worker termination before transaction commit.
+
+Application-level retryable failures are recorded durably and consume
+the configured retry budget. Abrupt process termination rolls back
+the transaction before an interrupted attempt can be recorded.
+
+Consequently, repeated worker crashes may cause repeated broker
+redeliveries without consuming the application retry budget.
+
+Full A06 acceptance requires:
+
+- Durable recording of interrupted processing attempts.
+- Recovery scheduling for abandoned processing work.
+- Bounded recovery across repeated worker crashes.
+- Protection against stale workers committing results after recovery.
+
+These requirements remain open for subsequent implementation
+and verification.
+
+Temporary crash instrumentation was removed after verification.
+
+Result: PARTIAL PASS.
