@@ -15,6 +15,83 @@ and exact-duplicate candidates. It preserves the original feedback.
 Start with manual capture. Webhook ingestion follows after the pipeline
 is verified.
 
+## System architecture
+
+```mermaid
+flowchart TD
+    User[Workspace user]
+    Web[Next.js frontend]
+    API[NestJS API]
+
+    subgraph Database["PostgreSQL"]
+        Feedback[(Feedback)]
+        Audit[(Audit history)]
+        Jobs[(Processing jobs)]
+        Outbox[(Transactional outbox)]
+        Attempts[(Failed attempts)]
+        Receipts[(Processing receipts)]
+        Quarantine[(Failure quarantine)]
+    end
+
+    subgraph RelayProcess["Outbox relay process"]
+        Relay[Outbox publisher]
+        Recovery[Expired-lease recovery scheduler]
+    end
+
+    subgraph Broker["RabbitMQ"]
+        Queue[Processing queue]
+        DLQ[Dead-letter queue]
+    end
+
+    Worker[Processing worker]
+    Recorder[Failure recorder]
+
+    User --> Web
+    Web -->|Authenticated requests| API
+    API --> Feedback
+    API --> Audit
+    API --> Jobs
+    API --> Outbox
+
+    Outbox -->|Claim due events| Relay
+    Relay -->|Processing events| Queue
+    Relay -->|Failure events| DLQ
+
+    Queue --> Worker
+    Worker -->|Read content| Feedback
+    Worker -->|Claim and complete| Jobs
+    Worker --> Receipts
+    Worker --> Attempts
+    Worker -->|Schedule retries| Outbox
+
+    Jobs -->|Expired leases| Recovery
+    Recovery --> Attempts
+    Recovery --> Receipts
+    Recovery -->|Release lease| Jobs
+    Recovery -->|Schedule recovery| Outbox
+
+    DLQ --> Recorder
+    Recorder --> Quarantine
+
+    API -->|Inspect failures| Quarantine
+
+    style Database fill:#172554,stroke:#60a5fa,color:#ffffff
+    style Broker fill:#431407,stroke:#fb923c,color:#ffffff
+    style RelayProcess fill:#052e16,stroke:#4ade80,color:#ffffff
+    style Worker fill:#312e81,stroke:#a5b4fc,color:#ffffff
+    style Recorder fill:#450a0a,stroke:#f87171,color:#ffffff
+```
+
+PostgreSQL stores authoritative processing state. RabbitMQ transports
+delivery messages between asynchronous components.
+
+The API commits feedback changes and delivery intent atomically.
+Workers claim processing jobs using expiring leases. The relay publishes
+due events and schedules recovery for abandoned jobs.
+
+The frontend retrieves processing status through authenticated API
+requests and automatically refreshes active jobs.
+
 ## Process responsibilities
 
 ### API
@@ -168,6 +245,82 @@ Neither table substitutes for the other.
 Retrying a successful capture with the same request key returns the
 existing feedback without creating another creation event or job.
 
+### Successful processing sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    actor User
+    participant Web as Next.js
+    participant API as NestJS
+    participant DB as PostgreSQL
+    participant Relay as Outbox relay
+    participant MQ as RabbitMQ
+    participant Worker as Processing worker
+
+    User->>Web: Capture feedback
+    Web->>API: Submit feedback
+
+    rect rgb(30, 58, 95)
+        Note over API,DB: Transaction 1 — Atomic capture
+        API->>DB: BEGIN
+        API->>DB: Insert feedback
+        API->>DB: Insert audit event
+        API->>DB: Insert pending processing job
+        API->>DB: Insert outbox event
+        API->>DB: COMMIT
+    end
+
+    API-->>Web: Feedback saved
+    Web-->>User: Display pending status
+
+    Relay->>DB: Claim due outbox event
+    Relay->>MQ: Publish persistent message
+    MQ-->>Relay: Publisher confirmation
+    Relay->>DB: Mark event published
+
+    Worker->>MQ: Request delivery
+    MQ-->>Worker: Processing event
+
+    rect rgb(30, 70, 55)
+        Note over Worker,DB: Transaction 2 — Durable claim
+        Worker->>DB: BEGIN
+        Worker->>DB: Validate event and check receipt
+        Worker->>DB: Acquire 30-second processing lease
+        Worker->>DB: COMMIT
+    end
+
+    Worker->>Worker: Normalize feedback and calculate result
+
+    rect rgb(55, 40, 90)
+        Note over Worker,DB: Transaction 3 — Protected completion
+        Worker->>DB: BEGIN
+        Worker->>DB: Verify content revision
+        Worker->>DB: Validate lease ownership and expiration
+        Worker->>DB: Persist result and release lease
+        Worker->>DB: Insert processing receipt
+        Worker->>DB: COMMIT
+    end
+
+    Worker->>MQ: Acknowledge delivery
+
+    Web->>API: Refresh processing status
+    API->>DB: Read current processing state
+    DB-->>API: Completed
+    API-->>Web: Processing result
+    Web-->>User: Display completed status
+```
+
+Processing calculation takes place outside database transactions.
+
+The claim transaction establishes durable ownership before calculation.
+The completion transaction atomically persists the result, releases the
+lease and records the processing receipt.
+
+RabbitMQ acknowledgement occurs after successful completion of the
+database transaction.
+
 ## Derived information
 
 Normalization version 1:
@@ -298,6 +451,137 @@ within the same bounded attempt policy.
 
 Lease tokens fence writes from workers whose claims have expired.
 
+### Worker crash and expired-lease recovery
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant MQ as RabbitMQ
+    participant A as Worker A
+    participant DB as PostgreSQL
+    participant Scheduler as Recovery scheduler
+    participant Relay as Outbox publisher
+    participant B as Worker B
+
+    MQ-->>A: Deliver event E1, attempt 1
+
+    A->>DB: Claim processing job
+    A->>DB: Set lease token A
+    A->>DB: Set expiration to 30 seconds
+    A->>DB: COMMIT
+
+    Note over A: Worker crashes before result commit
+
+    MQ->>MQ: Requeue unacknowledged delivery
+
+    Note over DB: Job remains processing
+    Note over DB: Lease expires
+
+    Scheduler->>DB: Find expired processing lease
+    Scheduler->>DB: Lock job with SKIP LOCKED
+
+    rect rgb(75, 45, 20)
+        Note over Scheduler,DB: Atomic recovery transaction
+        Scheduler->>DB: Validate original event and lease
+        Scheduler->>DB: Record PROCESSING_INTERRUPTED
+        Scheduler->>DB: Set status to retrying
+        Scheduler->>DB: Advance to attempt 2
+        Scheduler->>DB: Release expired lease
+        Scheduler->>DB: Insert delayed outbox event E2
+        Scheduler->>DB: Record receipt for E1
+        Scheduler->>DB: COMMIT
+    end
+
+    opt Original delivery remains queued
+        MQ-->>B: Redeliver event E1
+        B->>DB: Check processing receipt
+        DB-->>B: Already consumed
+        B->>MQ: Acknowledge duplicate
+    end
+
+    Note over Relay: Retry becomes due
+
+    Relay->>DB: Claim event E2
+    Relay->>MQ: Publish attempt 2
+    MQ-->>Relay: Publisher confirmation
+    Relay->>DB: Mark event published
+
+    MQ-->>B: Deliver event E2
+
+    B->>DB: Acquire new processing lease
+    B->>B: Calculate processing result
+    B->>DB: Commit result and receipt
+    B->>MQ: Acknowledge delivery
+
+    Note over DB: Completed on attempt 2
+```
+
+A processing claim survives worker termination because it is committed
+before result calculation.
+
+An expired lease consumes one application attempt. The recovery scheduler
+records the interruption and schedules the next attempt using the existing
+bounded retry policy.
+
+If the original event is redelivered while its durable claim still exists,
+the worker acknowledges it as already claimed. If it is redelivered after
+recovery, the processing receipt identifies it as a duplicate.
+
+Concurrent schedulers use row-level locking with SKIP LOCKED to prevent
+duplicate recovery of the same expired lease.
+
+### Processing job lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: Feedback captured or edited
+
+    Pending --> Processing: Acquire lease
+    Retrying --> Processing: Retry delivered and claimed
+
+    Processing --> Completed: Result committed
+    Processing --> Superseded: Content revision changed
+
+    Processing --> Retrying: Temporary failure with attempts remaining
+    Processing --> Retrying: Expired lease with attempts remaining
+
+    Processing --> Failed: Retry budget exhausted
+    Processing --> Failed: Final processing lease expired
+
+    Completed --> [*]
+    Superseded --> [*]
+    Failed --> [*]
+
+    note right of Processing
+        Durable lease token
+        Original event ID
+        30-second expiration
+        Protected result writes
+    end note
+
+    note right of Retrying
+        Failed attempt recorded
+        Delayed outbox event created
+        Processing lease released
+    end note
+
+    note right of Failed
+        Terminal failure recorded
+        Failure event scheduled
+        Eligible for authorized replay
+        after failure recording
+    end note
+```
+
+A processing job represents work for one feedback content revision and
+processor version.
+
+Automatic retries advance the attempt number within the same job.
+Manual replay creates a separate job linked to the original failure.
+
+Completed, superseded and failed jobs retain their historical state.
+
 ## Terminal failures and the dead-letter queue
 
 Invalid supported input and exhausted retries are terminal failures.
@@ -351,6 +635,86 @@ active jobs for the same feedback revision and processor version.
 
 Replay preserves the original failure history.
 It does not blindly republish arbitrary DLQ payloads.
+
+### Terminal failure and manual replay
+
+```mermaid
+flowchart TD
+    Processing[Processing job]
+    Failure[Retryable failure or expired lease]
+    Budget{Attempts remaining?}
+
+    Retry[Record failed attempt]
+    Delay[Create delayed outbox event]
+    Next[Deliver next attempt]
+
+    Terminal[Mark job failed]
+    FailureEvent[Create terminal failure outbox event]
+    DLQ[Dead-letter queue]
+    Recorder[Failure recorder]
+    Quarantine[(Failure quarantine)]
+
+    UI[Display Needs attention]
+    Editor[Editor requests replay]
+    Auth{Authorized and eligible?}
+    Reject[Reject replay request]
+
+    Replay[Create new processing job]
+    Audit[Record replay audit event]
+    Outbox[Create new outbox event]
+    Worker[Process replay]
+    Completed[Completed]
+    History[Preserve original failure history]
+
+    Processing --> Failure
+    Failure --> Budget
+
+    Budget -->|Yes| Retry
+    Retry --> Delay
+    Delay --> Next
+    Next --> Processing
+
+    Budget -->|No| Terminal
+    Terminal --> FailureEvent
+    FailureEvent --> DLQ
+    DLQ --> Recorder
+    Recorder --> Quarantine
+
+    Quarantine --> UI
+    UI --> Editor
+    Editor --> Auth
+
+    Auth -->|No| Reject
+    Auth -->|Yes| Replay
+
+    Replay --> Audit
+    Replay --> Outbox
+    Outbox --> Worker
+
+    Worker -->|Success| Completed
+    Worker -->|Failure| Failure
+
+    Completed --> History
+    Terminal --> History
+
+    style Completed fill:#14532d,stroke:#4ade80,color:#ffffff
+    style Terminal fill:#7f1d1d,stroke:#f87171,color:#ffffff
+    style Retry fill:#78350f,stroke:#fbbf24,color:#ffffff
+    style Replay fill:#1e3a8a,stroke:#60a5fa,color:#ffffff
+```
+
+An exhausted processing job generates a terminal failure event through
+the transactional outbox.
+
+The failure recorder persists the failure before acknowledging the
+dead-letter delivery.
+
+Authorized replay creates a new job, audit record and outbox event
+atomically. The original job and its failed attempts remain available
+for inspection.
+
+Replay requests use idempotency keys to prevent duplicate recovery
+actions.
 
 ## Existing feedback and AI
 
