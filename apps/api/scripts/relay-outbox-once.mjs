@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { runRabbitMQ } from './rabbitmq-runner.mjs';
+import { recoverExpiredProcessing } from './processing-leases.mjs';
 
 const { DATABASE_URL, RABBITMQ_URL } = process.env;
 if (!DATABASE_URL || !RABBITMQ_URL) {
@@ -133,13 +134,33 @@ try {
     setup: declareTopology,
 
     async execute(channel) {
-      const published = await relayOne(channel);
+      let recovered;
 
-      if (!published && !process.argv.includes('--watch')) {
-        console.log('No due outbox events.');
+      try {
+        recovered = await recoverExpiredProcessing(pool);
+
+        if (recovered) {
+          console.log(
+            `[recovery] Recovered job ${recovered.jobId}, ` +
+              `attempt ${recovered.attempt}, ` +
+              `status ${recovered.status}`,
+          );
+        }
+      } catch (error) {
+        console.error('[recovery] Recovery failed', error.code ?? error.name);
+
+        if (!process.argv.includes('--watch')) {
+          throw error;
+        }
       }
 
-      return published;
+      const published = await relayOne(channel);
+
+      if (!published && !recovered && !process.argv.includes('--watch')) {
+        console.log('No expired leases or due outbox events.');
+      }
+
+      return published || Boolean(recovered);
     },
   });
 } catch {

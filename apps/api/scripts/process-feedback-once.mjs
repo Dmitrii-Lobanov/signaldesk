@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import {
-  getRetryDelayMs,
-  MAX_PROCESSING_ATTEMPTS,
-} from '../dist/processing/retry-policy.js';
+import { MAX_PROCESSING_ATTEMPTS } from '../dist/processing/retry-policy.js';
+import { transaction, receipt, scheduleFailure } from './processing-leases.mjs';
 import { runRabbitMQ } from './rabbitmq-runner.mjs';
 import pg from 'pg';
 import { normalizeFeedback } from '../dist/processing/normalize-feedback.js';
@@ -98,94 +96,9 @@ function readEvent(message) {
 
 class RetryableProcessingError extends Error {}
 
-async function scheduleFailure(client, event) {
-  const { eventId, workspaceId, correlationId, data } = event;
-  const { jobId, attempt, feedbackId, contentRevision } = data;
-
-  const delay = getRetryDelayMs(attempt);
-  const terminal = delay === null;
-  const status = terminal ? 'failed' : 'retrying';
-  const failureId = terminal ? randomUUID() : null;
-  const errorCode = 'PROCESSING_TEMPORARILY_UNAVAILABLE';
-
-  const {
-    rows: [record],
-  } = await client.query(
-    `INSERT INTO feedback_processing_attempts
-       (event_id, job_id, attempt, error_code, retry_at, failure_id)
-     VALUES (
-       $1, $2, $3, $4,
-       now() + $5::integer * interval '1 millisecond',
-       $6
-     )
-     RETURNING failed_at, retry_at`,
-    [eventId, jobId, attempt, errorCode, delay, failureId],
-  );
-
-  const nextEventId = randomUUID();
-  const occurredAt = record.failed_at.toISOString();
-
-  const envelope = terminal
-    ? {
-        eventId: nextEventId,
-        type: 'feedback.processing.failed',
-        schemaVersion: 1,
-        occurredAt,
-        workspaceId,
-        correlationId,
-        causationId: eventId,
-        data: {
-          failureId,
-          originalEventId: eventId,
-          feedbackId,
-          contentRevision,
-          jobId,
-          attempt,
-          processorVersion: data.processorVersion,
-          failedAt: occurredAt,
-          errorCode,
-        },
-      }
-    : {
-        ...event,
-        eventId: nextEventId,
-        occurredAt,
-        causationId: eventId,
-        data: {
-          ...data,
-          attempt: attempt + 1,
-        },
-      };
-
-  await client.query(
-    `UPDATE feedback_processing_jobs
-     SET status = $2, attempt = $3
-     WHERE id = $1`,
-    [jobId, status, terminal ? attempt : attempt + 1],
-  );
-
-  await client.query(
-    `INSERT INTO processing_outbox
-       (event_id, job_id, exchange_name, routing_key,
-        envelope, available_at)
-     VALUES ($1, $2, $3, $4, $5::jsonb, COALESCE($6, now()))`,
-    [
-      nextEventId,
-      jobId,
-      terminal ? 'signaldesk.failures' : 'signaldesk.processing',
-      terminal
-        ? 'feedback.processing.failed.v1'
-        : 'feedback.processing.requested.v1',
-      JSON.stringify(envelope),
-      record.retry_at,
-    ],
-  );
-
-  return status;
-}
-
-async function saveResult(client, event) {
+async function claimProcessingJob(client, event) {
   const { eventId, workspaceId, data } = event;
+
   const { feedbackId, jobId, contentRevision, attempt, processorVersion } =
     data;
 
@@ -206,7 +119,7 @@ async function saveResult(client, event) {
   const {
     rows: [job],
   } = await client.query(
-    `SELECT status, attempt
+    `SELECT status, attempt, lease_event_id
      FROM feedback_processing_jobs
      WHERE id = $1 AND workspace_id = $2
        AND feedback_id = $3 AND content_revision = $4
@@ -219,92 +132,156 @@ async function saveResult(client, event) {
     throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
-  const receipt = await client.query(
-    `SELECT 1 FROM feedback_processing_receipts
+  const existingReceipt = await client.query(
+    `SELECT 1
+     FROM feedback_processing_receipts
      WHERE event_id = $1 AND job_id = $2`,
     [eventId, jobId],
   );
 
-  if (receipt.rowCount === 1) return 'duplicate';
+  if (existingReceipt.rowCount === 1) {
+    return { outcome: 'duplicate' };
+  }
 
   const scheduled = await client.query(
     `SELECT 1 FROM processing_outbox
      WHERE event_id = $1 AND job_id = $2
        AND envelope = $3::jsonb
-       AND available_at <= now()`,
+       AND available_at <= clock_timestamp()`,
     [eventId, jobId, JSON.stringify(event)],
   );
 
-  if (
-    scheduled.rowCount !== 1 ||
-    !['pending', 'retrying'].includes(job.status) ||
-    job.attempt !== attempt
-  ) {
+  if (scheduled.rowCount !== 1 || job.attempt !== attempt) {
     throw new InvalidProcessingMessage('INVALID_EVENT');
   }
 
-  let status;
-  let result = null;
+  if (job.status === 'processing' && job.lease_event_id === eventId) {
+    return { outcome: 'already_claimed' };
+  }
 
-  if (feedback.content_revision !== contentRevision) {
+  if (!['pending', 'retrying'].includes(job.status)) {
+    throw new InvalidProcessingMessage('INVALID_EVENT');
+  }
+
+  const token = randomUUID();
+
+  await client.query(
+    `UPDATE feedback_processing_jobs
+     SET status = 'processing',
+         lease_token = $2,
+         lease_event_id = $3,
+         lease_expires_at =
+           clock_timestamp() + interval '30 seconds'
+     WHERE id = $1`,
+    [jobId, token, eventId],
+  );
+
+  return {
+    token,
+    feedback,
+  };
+}
+
+async function completeProcessingJob(client, event, claim, result, status) {
+  const { jobId, feedbackId, contentRevision, attempt } = event.data;
+
+  const {
+    rows: [current],
+  } = await client.query(
+    `SELECT content_revision
+     FROM feedback
+     WHERE workspace_id = $1 AND id = $2
+     FOR UPDATE`,
+    [event.workspaceId, feedbackId],
+  );
+
+  if (!current) {
+    throw new Error('Feedback missing');
+  }
+
+  if (current.content_revision !== contentRevision) {
     status = 'superseded';
-  } else {
-    try {
-      result = JSON.stringify(normalizeFeedback(feedback.content));
-      status = 'completed';
-    } catch (error) {
-      if (!(error instanceof RetryableProcessingError)) {
-        throw error;
-      }
+    result = null;
+  }
 
-      status = await scheduleFailure(client, event);
+  if (status === 'retryable_failure') {
+    status = await scheduleFailure(client, event, claim.token);
+  } else {
+    const updated = await client.query(
+      `UPDATE feedback_processing_jobs
+       SET status = $2,
+           result = $3::jsonb,
+           lease_token = NULL,
+           lease_event_id = NULL,
+           lease_expires_at = NULL
+       WHERE id = $1
+         AND status = 'processing'
+         AND lease_token = $4
+         AND lease_event_id = $5
+         AND attempt = $6
+         AND lease_expires_at > clock_timestamp()`,
+      [jobId, status, result, claim.token, event.eventId, attempt],
+    );
+
+    if (updated.rowCount !== 1) {
+      throw new Error('Processing lease lost');
     }
   }
 
-  if (status === 'completed' || status === 'superseded') {
-    await client.query(
-      `UPDATE feedback_processing_jobs
-       SET status = $2, result = $3::jsonb
-       WHERE id = $1`,
-      [jobId, status, result],
-    );
-  }
-
-  await client.query(
-    `INSERT INTO feedback_processing_receipts (event_id, job_id)
-     VALUES ($1, $2)`,
-    [eventId, jobId],
-  );
+  await receipt(client, event.eventId, jobId);
 
   return status;
 }
 
 async function processDelivery(channel, message) {
-  const client = await pool.connect();
-
-  let outcome;
   let event;
+  let claim;
+  let outcome;
 
   try {
-    await client.query('BEGIN');
+    event = readEvent(message);
 
-    try {
-      event = readEvent(message);
-      outcome = await saveResult(client, event);
-    } catch (error) {
-      if (!(error instanceof InvalidProcessingMessage)) {
-        throw error;
-      }
+    claim = await transaction(pool, (client) =>
+      claimProcessingJob(client, event),
+    );
 
-      outcome = await quarantineMessage(client, queue, message, error.code);
+    outcome = claim.outcome;
+  } catch (error) {
+    if (!(error instanceof InvalidProcessingMessage)) {
+      throw error;
     }
 
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
+    outcome = await transaction(pool, (client) =>
+      quarantineMessage(client, queue, message, error.code),
+    );
+  }
+
+  if (claim?.token) {
+    console.log(
+      `[worker] Claimed job ${event.data.jobId}, ` +
+        `attempt ${event.data.attempt}`,
+    );
+
+    let status = 'superseded';
+    let result = null;
+
+    if (claim.feedback.content_revision === event.data.contentRevision) {
+      try {
+        result = JSON.stringify(normalizeFeedback(claim.feedback.content));
+
+        status = 'completed';
+      } catch (error) {
+        if (!(error instanceof RetryableProcessingError)) {
+          throw error;
+        }
+
+        status = 'retryable_failure';
+      }
+    }
+
+    outcome = await transaction(pool, (client) =>
+      completeProcessingJob(client, event, claim, result, status),
+    );
   }
 
   channel.ack(message);
