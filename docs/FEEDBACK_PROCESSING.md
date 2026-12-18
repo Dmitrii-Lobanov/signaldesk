@@ -1162,7 +1162,8 @@ verified through the repeated A06 acceptance scenario.
 
 The following scenarios require additional verification:
 
-- Rejection of results from expired or replaced lease owners.
+- Rejection of results from expired or replaced lease owners
+  was subsequently verified in A13.
 - Concurrent recovery scheduler execution.
 - Retry budget enforcement across repeated worker crashes.
 
@@ -1360,10 +1361,260 @@ automatic status refresh.
 The scheduler was started manually after lease expiration to inspect
 each intermediate state independently.
 
-Concurrent scheduler execution, stale worker rejection and repeated
-worker crashes through retry exhaustion require separate acceptance
-tests.
+Stale worker rejection was subsequently verified in A13.
+Concurrent scheduler execution and repeated worker crashes through
+retry exhaustion require separate acceptance tests.
 
 Temporary crash instrumentation was removed after verification.
+
+Result: PASS.
+
+## A13 — Stale result and expired lease protection
+
+Verified locally on 2026-12-18.
+
+### Objective
+
+Verify that obsolete processing workers cannot overwrite newer
+feedback revisions or processing results committed by replacement
+workers.
+
+### Test configuration
+
+- Application baseline: `7b4bcb7`.
+- Processing implementation: `3d2b2b2`.
+- PostgreSQL with durable processing leases.
+- RabbitMQ with persistent processing and dead-letter queues.
+- Continuous outbox relay and expired-lease recovery scheduler.
+- Two independently controlled processing workers.
+- Normal processing lease duration: 30 seconds.
+- Temporary extended lease duration: 600 seconds.
+- Temporary pause injection before result persistence.
+- Automatic frontend polling interval: five seconds.
+
+The temporary pause allowed workers to retain their RabbitMQ
+connections while delaying result submission.
+
+### A13.1 — Stale content revision
+
+Synthetic feedback:
+
+- Revision 1: `A13 original feedback`.
+- Revision 2: `A13 updated feedback contains additional words`.
+
+Worker A claimed revision 1 using an extended lease and paused
+after calculating the processing result.
+
+The feedback was edited while Worker A remained paused.
+The edit created revision 2 and a separate processing job.
+
+Worker B processed revision 2 successfully before Worker A resumed.
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    actor Editor
+    participant API as Feedback API
+    participant DB as PostgreSQL
+    participant A as Worker A
+    participant B as Worker B
+
+    Editor->>API: Create revision 1
+    API->>DB: Store revision 1 and processing job
+
+    A->>DB: Claim revision 1
+    A->>A: Calculate result
+
+    Note over A: Paused before result submission
+
+    Editor->>API: Edit feedback
+    API->>DB: Store revision 2 and processing job
+
+    B->>DB: Claim revision 2
+    B->>B: Calculate result
+    B->>DB: Commit revision 2 result
+
+    Note over DB: Revision 2 completed
+
+    A->>DB: Resume and verify current revision
+    DB-->>A: Current revision is 2
+
+    A->>DB: Mark revision 1 superseded
+    A->>DB: Release lease and record receipt
+
+    Note over DB: Revision 2 result remains unchanged
+```
+
+### Observed revision state
+
+| Property            | Revision 1 | Revision 2 |
+| ------------------- | ---------- | ---------- |
+| Final status        | superseded | completed  |
+| Processing attempt  | 1          | 1          |
+| Result persisted    | No         | Yes        |
+| Word count          | —          | 6          |
+| Processing receipts | 1          | 1          |
+| Failed attempts     | 0          | 0          |
+| Lease released      | Yes        | Yes        |
+
+### Verified behavior
+
+- Revision 2 completed while revision 1 remained in progress.
+- Worker A detected that its content revision was obsolete.
+- The obsolete calculation was discarded.
+- Revision 1 was recorded as superseded.
+- Revision 2 retained its successful processing result.
+- Both processing leases were released.
+- No unnecessary retry was scheduled.
+- Processing history preserved both revisions.
+- The frontend displayed the current revision's processing result.
+
+Content revision validation protects newer feedback from delayed
+processing results.
+
+Result: PASS.
+
+### A13.2 — Expired processing lease
+
+Synthetic feedback: `A13 expired lease fencing test`.
+
+Worker A claimed attempt 1 using the normal 30-second lease and
+paused before result submission.
+
+The worker remained alive while its lease expired.
+
+The recovery scheduler detected the expired claim, recorded the
+interruption and scheduled attempt 2 through the transactional outbox.
+
+Worker B acquired a replacement lease and completed processing before
+Worker A resumed.
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant A as Worker A
+    participant DB as PostgreSQL
+    participant Scheduler as Recovery scheduler
+    participant MQ as RabbitMQ
+    participant B as Worker B
+
+    A->>DB: Claim attempt 1 with lease A
+    A->>A: Calculate result
+
+    Note over A: Paused before result submission
+    Note over DB: Lease A expires
+
+    Scheduler->>DB: Lock expired job
+    Scheduler->>DB: Record PROCESSING_INTERRUPTED
+    Scheduler->>DB: Schedule attempt 2
+    Scheduler->>DB: Release expired lease
+    Scheduler->>DB: Record original event receipt
+
+    Note over Scheduler,MQ: Relay publishes replacement event
+
+    MQ-->>B: Deliver attempt 2
+    B->>DB: Claim attempt 2 with lease B
+
+    Note over A,B: Both workers remain alive
+
+    B->>DB: Commit protected processing result
+    B->>MQ: Acknowledge replacement event
+
+    A->>DB: Attempt result write using obsolete lease A
+    DB-->>A: Zero rows updated
+
+    Note over A: Stale result rejected
+    Note over DB: Worker B result remains authoritative
+
+    MQ-->>B: Redeliver original event
+    B->>DB: Check original event receipt
+    DB-->>B: Already consumed
+    B->>MQ: Acknowledge duplicate
+```
+
+### Observed processing state
+
+| Stage                   | Status     | Attempt | Lease | Receipts | Failures |
+| ----------------------- | ---------- | ------- | ----- | -------- | -------- |
+| Worker A claimed        | processing | 1       | A     | 0        | 0        |
+| Recovery scheduled      | retrying   | 2       | None  | 1        | 1        |
+| Worker B claimed        | processing | 2       | B     | 1        | 1        |
+| Worker B completed      | completed  | 2       | None  | 2        | 1        |
+| Worker A write rejected | completed  | 2       | None  | 2        | 1        |
+
+### Lease fencing verification
+
+The protected result update requires all of the following conditions:
+
+- Matching processing job ID.
+- Current processing status.
+- Matching lease token.
+- Matching processing event ID.
+- Matching application attempt number.
+- Unexpired lease according to the PostgreSQL clock.
+
+Worker A resumed with obsolete ownership information after Worker B
+had completed processing.
+
+The protected update rejected the obsolete result and the completion
+transaction rolled back.
+
+### Final database state
+
+| Property                    | Observed value         |
+| --------------------------- | ---------------------- |
+| Processing jobs             | 1                      |
+| Content revision            | 1                      |
+| Final processing status     | completed              |
+| Final processing attempt    | 2                      |
+| Word count                  | 5                      |
+| Processing results          | 1                      |
+| Processing receipts         | 2                      |
+| Interrupted attempts        | 1                      |
+| Interruption error code     | PROCESSING_INTERRUPTED |
+| Processing outbox events    | 2                      |
+| Remaining processing leases | 0                      |
+
+### Duplicate delivery verification
+
+- Worker A exited without acknowledging its obsolete delivery.
+- RabbitMQ restored the original delivery.
+- The replacement worker recognized the original processing receipt.
+- The original event was acknowledged as a duplicate.
+- No additional processing attempt was created.
+- No additional failure record was created.
+- No additional outbox event was scheduled.
+
+### Final RabbitMQ state
+
+| Queue                                 | Ready | Unacknowledged |
+| ------------------------------------- | ----- | -------------- |
+| signaldesk.feedback.processing.v1     | 0     | 0              |
+| signaldesk.feedback.processing.dlq.v1 | 0     | 0              |
+
+### Verified guarantees
+
+- Content revision validation prevents stale content results.
+- Durable leases allow recovery while an obsolete worker remains alive.
+- Replacement workers acquire independent lease tokens.
+- Protected writes reject obsolete processing ownership.
+- Interrupted attempts remain visible in processing history.
+- Duplicate deliveries do not create additional processing effects.
+- Successful replacement results survive obsolete worker execution.
+
+### Verification limitations
+
+The expired worker resumed after the replacement worker completed.
+
+An additional concurrency test can verify rejection while the
+replacement worker still holds an active lease, independently of
+the completed-status condition.
+
+Concurrent recovery scheduler execution is covered by A14.
+
+Temporary pause instrumentation, diagnostic logging and extended
+test lease configuration were removed after verification.
 
 Result: PASS.
