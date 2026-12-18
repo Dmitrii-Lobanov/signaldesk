@@ -1052,31 +1052,25 @@ The worker was restarted without crash injection.
 - Successful recovery produces one committed processing result.
 - Interrupted processing does not leave the job permanently stuck.
 
-### Remaining reliability gap
+### Reliability gap identified during initial verification
 
-The current implementation relies on RabbitMQ redelivery to recover
+The initial implementation relied on RabbitMQ redelivery to recover
 from abrupt worker termination before transaction commit.
 
-Application-level retryable failures are recorded durably and consume
-the configured retry budget. Abrupt process termination rolls back
-the transaction before an interrupted attempt can be recorded.
+Repeated worker crashes could cause repeated broker redeliveries
+without consuming the application retry budget.
 
-Consequently, repeated worker crashes may cause repeated broker
-redeliveries without consuming the application retry budget.
+This verification identified the need for durable processing claims,
+expired-lease recovery and interrupted-attempt tracking.
 
-Full A06 acceptance requires:
-
-- Durable recording of interrupted processing attempts.
-- Recovery scheduling for abandoned processing work.
-- Bounded recovery across repeated worker crashes.
-- Protection against stale workers committing results after recovery.
-
-These requirements remain open for subsequent implementation
-and verification.
+These mechanisms were subsequently implemented in commit `3d2b2b2`
+and verified through the A06 recovery scenario documented below.
 
 Temporary crash instrumentation was removed after verification.
 
-Result: PARTIAL PASS.
+Initial result: PARTIAL PASS.
+
+Subsequent result: PASS for interrupted-attempt recovery.
 
 ## Durable processing lease verification
 
@@ -1158,19 +1152,218 @@ messages.
 - Normal processing does not consume additional retry attempts.
 - The frontend reflects processing state transitions automatically.
 
-### Remaining verification
+### Verification scope
 
-The following scenarios require the expired-lease recovery scheduler
-and additional failure testing:
+This initial verification established that processing leases are
+persisted before calculation and released upon successful completion.
 
-- Worker termination after committing a processing claim.
-- Durable recording of interrupted attempts.
-- Automatic recovery of abandoned processing leases.
+Worker termination and interrupted-attempt recovery were subsequently
+verified through the repeated A06 acceptance scenario.
+
+The following scenarios require additional verification:
+
 - Rejection of results from expired or replaced lease owners.
 - Concurrent recovery scheduler execution.
 - Retry budget enforcement across repeated worker crashes.
 
-A06 remains partially verified until interrupted-attempt recovery
-is implemented and tested.
-
 Result: PASS for normal processing and active lease observation.
+
+## A06 — Durable recovery of interrupted worker attempts
+
+Verified locally on 2026-12-18.
+
+### Objective
+
+Verify that abrupt worker termination before result commit preserves
+durable processing ownership, prevents partial result persistence,
+records the interrupted attempt and schedules automatic recovery.
+
+### Test configuration
+
+- Application baseline: `2e1fd79`.
+- Processing implementation: `3d2b2b2`.
+- Synthetic feedback: `A06 durable lease crash recovery test`.
+- PostgreSQL with durable processing lease migration applied.
+- RabbitMQ with persistent processing and dead-letter queues.
+- Processing lease duration: 30 seconds.
+- Maximum application attempts: five.
+- Initial retry delay: five seconds plus bounded jitter.
+- Frontend polling interval: five seconds.
+- Initial processing queues, active leases and unpublished outbox
+  events were empty.
+
+### Failure injection
+
+Temporary crash instrumentation terminated the worker using SIGKILL
+after executing the processing result update and receipt insertion,
+but before committing the completion transaction.
+
+The processing claim had already been committed in a separate
+transaction.
+
+The relay was temporarily stopped after publishing the original
+event to allow independent inspection of the expired lease.
+
+### Observed recovery sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+
+    participant MQ as RabbitMQ
+    participant Worker as Processing worker
+    participant DB as PostgreSQL
+    participant Relay as Recovery scheduler and relay
+
+    MQ-->>Worker: Deliver original event
+    Worker->>DB: Commit processing claim
+    Worker->>DB: Begin completion transaction
+    Worker->>DB: Write result and receipt
+
+    Note over Worker: SIGKILL before COMMIT
+
+    DB->>DB: Roll back completion transaction
+    MQ->>MQ: Requeue original delivery
+
+    Note over DB: Durable claim survives
+    Note over DB: 30-second lease expires
+
+    Relay->>DB: Lock expired job
+    Relay->>DB: Record PROCESSING_INTERRUPTED
+    Relay->>DB: Schedule attempt 2 through outbox
+    Relay->>DB: Record original event receipt
+    Relay->>DB: Release lease and commit
+
+    MQ-->>Worker: Redeliver original event
+    Worker->>DB: Find existing receipt
+    Worker->>MQ: Acknowledge duplicate
+
+    Relay->>MQ: Publish replacement event
+    MQ-->>Worker: Deliver attempt 2
+
+    Worker->>DB: Commit new processing claim
+    Worker->>DB: Commit result and receipt
+    Worker->>MQ: Acknowledge completed delivery
+
+    Note over DB: Completed with one recorded interruption
+```
+
+### Database state transitions
+
+| Property           | Initial | After crash | After recovery scheduling | Final     |
+| ------------------ | ------- | ----------- | ------------------------- | --------- |
+| Status             | pending | processing  | retrying                  | completed |
+| Attempt            | 1       | 1           | 2                         | 2         |
+| Lease present      | No      | Yes         | No                        | No        |
+| Result persisted   | No      | No          | No                        | Yes       |
+| Receipts           | 0       | 0           | 1                         | 2         |
+| Failed attempts    | 0       | 0           | 1                         | 1         |
+| Interrupted events | 0       | 0           | 1                         | 1         |
+
+### Transaction rollback verification
+
+- The durable processing claim survived worker termination.
+- PostgreSQL rolled back the uncommitted processing result.
+- PostgreSQL rolled back the uncommitted processing receipt.
+- RabbitMQ restored the unacknowledged delivery.
+- The processing lease remained observable after worker termination.
+- The lease expired according to the database clock.
+
+### Recovery scheduler verification
+
+The relay was executed once after lease expiration.
+
+- The scheduler detected the abandoned processing job.
+- The expired job was locked for recovery.
+- Attempt 1 was recorded with PROCESSING_INTERRUPTED.
+- The processing job advanced to attempt 2.
+- All expired lease fields were cleared.
+- A delayed replacement event was created through the outbox.
+- The original event received a durable processing receipt.
+- The replacement event retained the original job identity.
+- The replacement event referenced the original event as its cause.
+
+Recovery scheduling committed atomically.
+
+### Duplicate delivery verification
+
+The original RabbitMQ delivery was consumed before publishing the
+replacement event.
+
+- The worker recognized the original processing receipt.
+- The original event was acknowledged as a duplicate.
+- No additional processing attempt was created.
+- No additional interrupted-attempt record was created.
+- The scheduled replacement event remained available for publication.
+
+### Successful replacement processing
+
+The continuous relay was restarted and published the replacement
+event after its scheduled availability time.
+
+- The worker claimed attempt 2 using a new processing lease.
+- Processing completed successfully.
+- The result and replacement event receipt were committed.
+- All processing lease fields were cleared.
+- The worker acknowledged the replacement delivery.
+
+### Final database state
+
+| Property                    | Observed value |
+| --------------------------- | -------------- |
+| Processing jobs             | 1              |
+| Content revision            | 1              |
+| Final status                | completed      |
+| Final attempt               | 2              |
+| Processing results          | 1              |
+| Processing receipts         | 2              |
+| Interrupted attempts        | 1              |
+| Processing outbox events    | 2              |
+| Unpublished outbox events   | 0              |
+| Remaining processing leases | 0              |
+
+### Final RabbitMQ state
+
+| Queue                                 | Ready | Unacknowledged |
+| ------------------------------------- | ----- | -------------- |
+| signaldesk.feedback.processing.v1     | 0     | 0              |
+| signaldesk.feedback.processing.dlq.v1 | 0     | 0              |
+
+### Frontend verification
+
+The feedback detail page reflected the processing lifecycle through
+automatic status refresh.
+
+- Pending status appeared before processing.
+- Processing status remained visible after worker termination.
+- Retrying status appeared after recovery scheduling.
+- Completed status appeared after successful replacement processing.
+- Processing history retained the interrupted first attempt.
+- The interruption displayed PROCESSING_INTERRUPTED and its retry time.
+- The original content revision remained unchanged.
+- No manual replay was required.
+
+### Verified guarantees
+
+- Processing ownership survives abrupt worker termination.
+- Incomplete result transactions cannot persist partial effects.
+- Expired processing leases enable recovery of abandoned work.
+- Interrupted attempts consume the application retry budget.
+- Recovery creates a replacement delivery through the transactional outbox.
+- Original event receipts prevent duplicate processing after recovery.
+- Successful recovery preserves interrupted-attempt history.
+- Abandoned jobs can return to normal processing without manual
+  database intervention.
+
+### Verification limitations
+
+The scheduler was started manually after lease expiration to inspect
+each intermediate state independently.
+
+Concurrent scheduler execution, stale worker rejection and repeated
+worker crashes through retry exhaustion require separate acceptance
+tests.
+
+Temporary crash instrumentation was removed after verification.
+
+Result: PASS.
