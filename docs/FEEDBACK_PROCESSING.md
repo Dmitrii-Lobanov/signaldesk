@@ -1747,3 +1747,112 @@ separate operational verification activities.
 Temporary concurrency instrumentation was removed after testing.
 
 Result: PASS.
+
+## A05 — Relay crash after publication
+
+Verified locally on 2026-12-21.
+
+### Objective
+
+Verify that relay termination after RabbitMQ publication confirmation
+but before recording publication success in PostgreSQL does not
+cause lost work or duplicate committed processing effects.
+
+### Test configuration
+
+- Application baseline: `f9bdaa4`.
+- PostgreSQL image: `postgres:18-alpine`.
+- RabbitMQ image: `rabbitmq:4-management`.
+- Synthetic feedback: `A05 relay crash after publication`.
+- Publication lease duration: 30 seconds.
+- Initial processing and dead-letter queues were empty.
+
+### Failure injection
+
+Temporary SIGKILL instrumentation terminated the relay immediately
+after RabbitMQ confirmed successful publication and before the
+outbox publication timestamp was persisted.
+
+```mermaid
+sequenceDiagram
+    participant DB as PostgreSQL
+    participant Relay as Outbox relay
+    participant MQ as RabbitMQ
+    participant Worker as Processing worker
+
+    Relay->>DB: Claim outbox event E1
+    Relay->>MQ: Publish E1
+    MQ-->>Relay: Publisher confirmation
+
+    Note over Relay: SIGKILL before publication bookkeeping
+    Note over DB: Event remains unpublished
+    Note over MQ: First delivery retained
+
+    Note over DB: Publication lease expires
+
+    Relay->>DB: Reclaim original event E1
+    Relay->>MQ: Republish E1
+    MQ-->>Relay: Publisher confirmation
+    Relay->>DB: Record publication success
+
+    Note over MQ: Two messages with identical event ID
+
+    MQ-->>Worker: First delivery
+    Worker->>DB: Commit result and processing receipt
+    Worker->>MQ: Acknowledge completed delivery
+
+    MQ-->>Worker: Duplicate delivery
+    Worker->>DB: Check processing receipt
+    DB-->>Worker: Already consumed
+    Worker->>MQ: Acknowledge duplicate
+
+    Note over DB: Exactly one committed processing result
+```
+
+### Observed state transitions
+
+| Stage                    | Published | Ready messages | Receipts |
+| ------------------------ | --------- | -------------- | -------- |
+| Initial capture          | No        | 0              | 0        |
+| Relay crash              | No        | 1              | 0        |
+| Successful republication | Yes       | 2              | 0        |
+| First delivery           | Yes       | 1              | 1        |
+| Duplicate delivery       | Yes       | 0              | 1        |
+
+### Recovery verification
+
+- RabbitMQ retained the original confirmed publication.
+- PostgreSQL retained the unpublished outbox event.
+- The publication lease expired and permitted reclamation.
+- The restarted relay published the same event ID.
+- Publication bookkeeping completed successfully.
+- RabbitMQ contained two deliveries for one logical event.
+- The first delivery completed processing successfully.
+- The second delivery was recognized as a duplicate.
+- No additional processing attempt was scheduled.
+
+### Final database state
+
+| Property                  | Observed value |
+| ------------------------- | -------------- |
+| Processing jobs           | 1              |
+| Processing status         | completed      |
+| Processing attempt        | 1              |
+| Processing receipts       | 1              |
+| Failed attempts           | 0              |
+| Outbox events             | 1              |
+| Unpublished events        | 0              |
+| Active publication leases | 0              |
+
+### Verified guarantees
+
+- Confirmed publication survives relay termination.
+- Unpublished outbox events remain recoverable.
+- Republication preserves event identity.
+- Duplicate deliveries produce no additional committed result.
+- Transport duplication does not consume application retry attempts.
+- Accepted feedback remains available throughout recovery.
+
+Temporary crash instrumentation was removed after verification.
+
+Result: PASS.
