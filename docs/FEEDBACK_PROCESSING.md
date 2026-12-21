@@ -1856,3 +1856,73 @@ sequenceDiagram
 Temporary crash instrumentation was removed after verification.
 
 Result: PASS.
+
+## A08 — Database unavailable during processing
+
+The manual test interrupted the worker's PostgreSQL connection after it
+committed the claim for attempt 1 and calculated the result, before it
+began the result transaction. A temporary TCP proxy isolated the outage
+to the worker. PostgreSQL remained available to the API and for inspection.
+
+### Observed state transitions
+
+```mermaid
+sequenceDiagram
+    participant MQ as RabbitMQ
+    participant W as Worker
+    participant DB as PostgreSQL
+    participant R as Relay
+
+    MQ->>W: Deliver attempt 1
+    W->>DB: Commit 30-second lease
+    Note over W,DB: Stop the worker's database proxy
+    W--xDB: Cannot start result transaction
+    W->>MQ: Close session without ACK
+    MQ->>MQ: Requeue delivery
+    Note over W: Reconnect with exponential backoff and jitter
+    Note over W,DB: Restore proxy
+    MQ->>W: Redeliver attempt 1
+    W->>DB: Confirm existing claim
+    W->>MQ: ACK already_claimed
+    Note over R,DB: Restart relay after lease expiry
+    R->>DB: Record interruption, receipt and retry atomically
+    R->>MQ: Publish attempt 2 when due
+    MQ->>W: Deliver attempt 2
+    W->>DB: Commit result and receipt, clear lease
+    W->>MQ: ACK completed
+```
+
+### Recovery verification
+
+- During the outage, the worker closed its RabbitMQ session without
+  acknowledging unfinished work. Reconnect delays increased with jitter,
+  avoiding a tight redelivery loop.
+- The job remained in `processing` on attempt 1 with its durable claim
+  intact. PostgreSQL contained no result, failure record or receipt.
+- After connectivity returned, the worker recognized the redelivered
+  event as `already_claimed`. The durable claim remained available for
+  recovery after the worker acknowledged that delivery.
+- The relay was paused during inspection. Once restarted, it recovered
+  the expired lease, recorded `PROCESSING_INTERRUPTED` for attempt 1
+  and scheduled attempt 2 through the outbox.
+- The same worker completed attempt 2 without a restart or manual replay.
+
+### Final database state
+
+| Property                 | Observed value |
+| ------------------------ | -------------- |
+| Content revision         | 1              |
+| Processing jobs          | 1              |
+| Processing status        | completed      |
+| Processing attempt       | 2              |
+| Interrupted attempts     | 1              |
+| Processing receipts      | 2              |
+| Published outbox events  | 2              |
+| Active processing leases | 0              |
+
+The first receipt covered the interrupted event. The second accompanied
+the committed result. Both the processing and dead-letter queues were empty.
+
+Temporary worker instrumentation was removed after verification.
+
+Result: PASS.
