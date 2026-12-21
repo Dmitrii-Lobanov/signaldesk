@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: signaldesk_processing_test
+      POSTGRES_USER: signaldesk
+      POSTGRES_PASSWORD: processing-test-only-password
+    ports:
+      - "127.0.0.1:5548:5432"
+    volumes:
+      - processing_test_postgres:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U signaldesk -d signaldesk_processing_test
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    hostname: signaldesk-processing-test-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: signaldesk
+      RABBITMQ_DEFAULT_PASS: processing-test-only-password
+    ports:
+      - "127.0.0.1:5674:5672"
+      - "127.0.0.1:15674:15672"
+    volumes:
+      - processing_test_rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test:
+        - CMD
+        - rabbitmq-diagnostics
+        - -q
+        - ping
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+volumes:
+  processing_test_postgres:
+  processing_test_rabbitmq:

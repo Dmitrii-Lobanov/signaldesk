@@ -139,6 +139,8 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   context,
   browser,
 }) => {
+  test.setTimeout(120_000);
+
   await page.goto("/sign-in");
   await page.getByRole("textbox", { name: "Email" }).fill(editorEmail);
   await page.getByLabel("Password").fill(password);
@@ -480,6 +482,84 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   expect(replayAudit.rows).toEqual([{ actor_user_id: editorUserId }]);
 
+  // A19 — verify automatic polling while processing is active.
+  const processingDraft = `A19 unsaved draft ${runId}`;
+
+  const processingEditor = page.getByRole("textbox", {
+    name: "Feedback text",
+  });
+
+  await processingEditor.fill(processingDraft);
+
+  await expect(
+    processingPanel.getByText("Status updates automatically every 5 seconds."),
+  ).toBeVisible();
+
+  let automaticStatusRequests = 0;
+
+  const detailPath = new URL(page.url()).pathname;
+
+  function countStatusRequests(request) {
+    const url = new URL(request.url());
+
+    if (
+      request.method() === "POST" &&
+      url.pathname === detailPath &&
+      request.headers()["next-action"]
+    ) {
+      automaticStatusRequests += 1;
+    }
+  }
+
+  page.on("request", countStatusRequests);
+
+  await expect
+    .poll(() => automaticStatusRequests, {
+      timeout: 12_000,
+      intervals: [250, 500, 1000],
+    })
+    .toBeGreaterThan(0);
+
+  await expect(processingEditor).toHaveValue(processingDraft);
+
+  // Allow the observed server action to finish.
+  await page.waitForLoadState("domcontentloaded");
+
+  // Simulate the Page Visibility API hidden state.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    });
+
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+  const requestsBeforeHidden = automaticStatusRequests;
+
+  // One complete polling interval plus a scheduling margin.
+  await page.waitForTimeout(6500);
+
+  expect(automaticStatusRequests).toBe(requestsBeforeHidden);
+
+  await expect(processingEditor).toHaveValue(processingDraft);
+
+  // Restore normal document visibility.
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, "hidden");
+
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+  await expect
+    .poll(() => automaticStatusRequests, {
+      timeout: 12_000,
+      intervals: [250, 500, 1000],
+    })
+    .toBeGreaterThan(requestsBeforeHidden);
+
+  await expect(processingEditor).toHaveValue(processingDraft);
+
   // Simulate the worker completing the replay.
   await pool.query(
     `UPDATE feedback_processing_jobs
@@ -522,6 +602,19 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   await expect(
     processingPanel.getByText("Status updates automatically every 5 seconds."),
   ).toHaveCount(0);
+
+  // A19 — completed jobs stop polling and preserve unsaved edits.
+  await expect(processingEditor).toHaveValue(processingDraft);
+
+  const requestsAfterCompletion = automaticStatusRequests;
+
+  await page.waitForTimeout(6500);
+
+  expect(automaticStatusRequests).toBe(requestsAfterCompletion);
+
+  await expect(processingEditor).toHaveValue(processingDraft);
+
+  page.off("request", countStatusRequests);
 
   await expect(
     processingPanel.getByRole("button", {
