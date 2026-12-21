@@ -523,6 +523,28 @@ export class FeedbackService {
        j.attempt,
        (j.result->>'wordCount')::integer AS word_count,
        (j.result->>'characterCount')::integer AS character_count,
+              CASE
+         WHEN j.status = 'completed' THEN (
+           SELECT COUNT(DISTINCT candidate.feedback_id)::integer
+           FROM feedback_processing_jobs candidate
+
+           JOIN feedback candidate_feedback
+             ON candidate_feedback.workspace_id = candidate.workspace_id
+            AND candidate_feedback.id = candidate.feedback_id
+            AND candidate_feedback.content_revision =
+                candidate.content_revision
+
+           WHERE candidate.workspace_id = f.workspace_id
+             AND candidate.feedback_id <> f.id
+             AND candidate.processor_version = $3
+             AND candidate.status = 'completed'
+             AND candidate.result->>'fingerprint' =
+                 j.result->>'fingerprint'
+             AND candidate.result->>'normalizedText' =
+                 j.result->>'normalizedText'
+         )
+         ELSE NULL
+       END AS duplicate_candidate_count,
        a.error_code,
        a.retry_at,
        q.failure_id,
@@ -576,6 +598,7 @@ export class FeedbackService {
       attempt: number | null;
       word_count: number | null;
       character_count: number | null;
+      duplicate_candidate_count: number | null;
       error_code: string | null;
       retry_at: Date | null;
       failure_id: string | null;
@@ -603,6 +626,8 @@ export class FeedbackService {
       attempt: row.attempt,
       wordCount: status === 'completed' ? row.word_count : null,
       characterCount: status === 'completed' ? row.character_count : null,
+      duplicateCandidateCount:
+        status === 'completed' ? row.duplicate_candidate_count : null,
       errorCode:
         status === 'failed' || status === 'retrying' ? row.error_code : null,
       retryAt:

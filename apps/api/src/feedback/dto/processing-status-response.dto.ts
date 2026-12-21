@@ -32,6 +32,15 @@ export class ProcessingStatusResponseDto {
   @ApiProperty({ type: Number, nullable: true })
   characterCount!: number | null;
 
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    minimum: 0,
+    description:
+      'Number of other current feedback records with identical normalized text in this workspace.',
+  })
+  duplicateCandidateCount!: number | null;
+
   @ApiProperty({ type: String, nullable: true })
   errorCode!: string | null;
 

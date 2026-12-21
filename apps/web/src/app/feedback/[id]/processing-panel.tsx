@@ -248,7 +248,24 @@ export function ProcessingPanel({ processing: initialProcessing }: Props) {
                 <dd>{processing.characterCount}</dd>
               </>
             )}
+
+            {processing.duplicateCandidateCount !== null && (
+              <>
+                <dt>Duplicate candidates</dt>
+                <dd>{processing.duplicateCandidateCount}</dd>
+              </>
+            )}
           </dl>
+
+          {processing.duplicateCandidateCount !== null &&
+            processing.duplicateCandidateCount > 0 && (
+              <p className={styles.processingMessage}>
+                {processing.duplicateCandidateCount === 1
+                  ? "One other feedback item has identical normalized text."
+                  : `${processing.duplicateCandidateCount} other feedback items have identical normalized text.`}{" "}
+                All original feedback records are preserved.
+              </p>
+            )}
 
           {processing.status === "not_started" && (
             <p className={styles.processingMessage}>

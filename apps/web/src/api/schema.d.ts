@@ -323,6 +323,8 @@ export interface components {
       attempt: number | null;
       wordCount: number | null;
       characterCount: number | null;
+      /** @description Number of other current feedback records with identical normalized text in this workspace. */
+      duplicateCandidateCount: number | null;
       errorCode: string | null;
       /** Format: date-time */
       retryAt: string | null;
