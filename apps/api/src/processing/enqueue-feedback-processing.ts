@@ -5,6 +5,7 @@ import {
   PROCESSOR_VERSION,
   type FeedbackProcessingRequested,
 } from './processing-event.js';
+import { assertProcessingCapacity } from './processing-capacity.js';
 
 export interface ProcessingReplay {
   failureId: string;
@@ -19,6 +20,8 @@ export async function enqueueFeedbackProcessing(
   contentRevision: number,
   replay?: ProcessingReplay,
 ): Promise<string> {
+  await assertProcessingCapacity(manager, workspaceId);
+
   const jobId = randomUUID();
 
   const event: FeedbackProcessingRequested = {
