@@ -1618,3 +1618,132 @@ Temporary pause instrumentation, diagnostic logging and extended
 test lease configuration were removed after verification.
 
 Result: PASS.
+
+## A14 — Concurrent delivery and recovery
+
+### Objective
+
+Verify that concurrent worker deliveries and competing recovery
+schedulers preserve processing correctness and prevent duplicate
+committed effects.
+
+### A14.1 — Concurrent worker delivery
+
+Synthetic feedback: `A14 concurrent worker delivery test`.
+
+A single processing event was published twice using the same
+event ID and message envelope.
+
+Worker A acquired a processing lease and temporarily paused.
+Worker B received the duplicate delivery while the original
+processing claim remained active.
+
+```mermaid
+sequenceDiagram
+    participant MQ as RabbitMQ
+    participant A as Worker A
+    participant DB as PostgreSQL
+    participant B as Worker B
+
+    MQ->>A: Deliver event E1
+    A->>DB: Acquire processing lease
+    DB-->>A: Claim committed
+
+    Note over A: Processing temporarily paused
+
+    MQ->>B: Deliver duplicate E1
+    B->>DB: Inspect processing job
+    DB-->>B: Existing durable claim
+    B->>MQ: Acknowledge already_claimed
+
+    A->>DB: Commit result and receipt
+    A->>MQ: Acknowledge completed delivery
+```
+
+### Observed worker state
+
+| Property            | Observed value |
+| ------------------- | -------------- |
+| Processing jobs     | 1              |
+| Final status        | completed      |
+| Processing attempt  | 1              |
+| Processing receipts | 1              |
+| Failed attempts     | 0              |
+| Outbox events       | 1              |
+| Remaining leases    | 0              |
+
+Only one worker committed the processing result.
+Duplicate delivery did not create an additional application attempt.
+
+Result: PASS.
+
+### A14.2 — Concurrent recovery schedulers
+
+Synthetic feedback: `A14 concurrent scheduler recovery test`.
+
+A worker acquired a processing lease and terminated before processing
+completed. The lease was allowed to expire.
+
+Two recovery scheduler instances attempted recovery of the same job.
+The first scheduler temporarily paused while holding the database
+row lock.
+
+```mermaid
+sequenceDiagram
+    participant A as Scheduler A
+    participant DB as PostgreSQL
+    participant B as Scheduler B
+
+    A->>DB: Lock expired job
+    DB-->>A: Row lock acquired
+
+    Note over A: Recovery temporarily paused
+
+    B->>DB: Find expired jobs using SKIP LOCKED
+    DB-->>B: No eligible unlocked jobs
+
+    Note over B: Scheduler B finishes
+
+    A->>DB: Record interrupted attempt
+    A->>DB: Schedule replacement event
+    A->>DB: Release lease and commit
+
+    Note over DB: Exactly one replacement event
+```
+
+### Observed recovery state
+
+| Property             | Observed value |
+| -------------------- | -------------- |
+| Processing jobs      | 1              |
+| Final status         | completed      |
+| Final attempt        | 2              |
+| Processing receipts  | 2              |
+| Interrupted attempts | 1              |
+| Total outbox events  | 2              |
+| Replacement events   | 1              |
+| Remaining leases     | 0              |
+| Unpublished events   | 0              |
+
+### Verified guarantees
+
+- Concurrent deliveries preserve exclusive processing ownership.
+- Duplicate deliveries do not create duplicate committed results.
+- Row-level locking prevents competing recovery transactions
+  from scheduling duplicate replacement attempts.
+- Interrupted processing consumes exactly one application attempt.
+- Successful recovery releases processing leases.
+- Both RabbitMQ queues return to zero ready and unacknowledged
+  messages.
+
+### Verification limitations
+
+These scenarios exercise controlled concurrency with two workers
+and two recovery scheduler instances.
+
+Sustained load, higher concurrency and multi-host recovery remain
+separate operational verification activities.
+
+Temporary concurrency instrumentation was removed after testing.
+
+Result: PASS.
