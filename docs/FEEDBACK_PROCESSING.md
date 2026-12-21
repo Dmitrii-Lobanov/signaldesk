@@ -1926,3 +1926,374 @@ the committed result. Both the processing and dead-letter queues were empty.
 Temporary worker instrumentation was removed after verification.
 
 Result: PASS.
+
+## A16 — Exact-duplicate candidate verification
+
+Result: PASS.
+
+### Objective
+
+Verify that SignalDesk identifies feedback records with identical
+normalized content while preserving workspace isolation, revision
+correctness and original source records.
+
+### Implementation
+
+The processing worker persists normalized text, a SHA-256 fingerprint
+and the processor version as part of the processing result.
+
+Duplicate candidates are calculated when processing status is retrieved.
+
+The lookup:
+
+- Restricts candidates to the current workspace.
+- Excludes the feedback record itself.
+- Requires a completed processing job.
+- Requires the current content revision.
+- Requires a compatible processor version.
+- Matches SHA-256 fingerprints.
+- Confirms equality by comparing normalized text.
+- Counts distinct feedback records.
+
+A partial PostgreSQL expression index supports fingerprint lookup among
+completed processing jobs.
+
+Duplicate relationships are derived dynamically, avoiding additional
+relationship maintenance when feedback is edited.
+
+### Duplicate detection flow
+
+```mermaid
+flowchart TD
+    A[Feedback content] --> B[Normalize text]
+    B --> C[Calculate SHA-256 fingerprint]
+    C --> D[(Persist processing result)]
+
+    E[Processing status request] --> F[Verify workspace membership]
+    F --> G[Load current processing result]
+    G --> H{Processing completed?}
+
+    H -->|No| I[Return null duplicate count]
+    H -->|Yes| J[Find matching fingerprints]
+
+    D --> J
+
+    J --> K[Restrict workspace and processor version]
+    K --> L[Exclude obsolete revisions and self]
+    L --> M[Compare normalized text]
+    M --> N[Count distinct feedback records]
+    N --> O[Return duplicate candidate count]
+```
+
+### Verification dataset
+
+Four synthetic feedback records were created in the same workspace.
+
+| Record | Content                                   | Duplicate candidates |
+| ------ | ----------------------------------------- | -------------------- |
+| 1      | `A16 Export monthly reports to CSV`       | 1                    |
+| 2      | `A16 Export    monthly reports    to CSV` | 1                    |
+| 3      | `A16 export monthly reports to CSV`       | 0                    |
+| 4      | `A16 Export monthly reports to CSV.`      | 0                    |
+
+Records 1 and 2 produced identical normalized text despite differences
+in whitespace.
+
+Records 3 and 4 remained distinct because normalization preserves case
+and punctuation.
+
+### Revision invalidation
+
+Record 2 was edited to contain different feedback.
+
+The edit created content revision 2 and scheduled a new processing job.
+
+After processing completed, the duplicate count for record 1 returned
+to zero.
+
+| Record | Current revision | Duplicate candidates |
+| ------ | ---------------- | -------------------- |
+| 1      | 1                | 0                    |
+| 2      | 2                | 0                    |
+
+The historical processing result for revision 1 remained available
+for inspection and was excluded from current duplicate detection.
+
+### Automated verification
+
+Integration tests verified:
+
+- Identical normalized text within one workspace.
+- Whitespace normalization.
+- Case and punctuation sensitivity.
+- Cross-workspace isolation.
+- Exclusion of obsolete content revisions.
+- Exclusion of incompatible processor versions.
+- Normalized text comparison after fingerprint matching.
+- Preservation of original feedback content.
+
+### API and UI verification
+
+The processing status response exposes `duplicateCandidateCount`.
+
+| Value    | Meaning                             |
+| -------- | ----------------------------------- |
+| `null`   | Processing has not completed        |
+| `0`      | No matching feedback records        |
+| Positive | Number of matching feedback records |
+
+The feedback detail page displays the duplicate candidate count and
+an explanatory message when matching records exist.
+
+Completed feedback retrieves updated duplicate counts when its status
+is refreshed or the detail page is reopened.
+
+### Verified guarantees
+
+- Duplicate detection is workspace-scoped.
+- Feedback cannot match itself.
+- Only current completed processing results participate.
+- Fingerprint equality alone is insufficient to establish a match.
+- Historical results cannot introduce obsolete duplicate candidates.
+- Each matching feedback record is counted once.
+- Original feedback records remain unchanged.
+- Duplicate detection performs no automatic merging or deletion.
+
+Exact-duplicate detection remains separate from message deduplication
+and capture request idempotency.
+
+Result: PASS.
+
+## A17 — Existing feedback backfill verification
+
+Result: PASS.
+
+### Objective
+
+Verify that feedback created before the introduction of background
+processing can be processed safely through the existing transactional
+outbox and worker infrastructure.
+
+The backfill must support repeated execution, concurrent execution and
+feedback editing without creating competing processing jobs or
+invalidating current processing results.
+
+### Implementation
+
+A workspace-scoped operator command schedules processing for feedback
+records that have no existing job for their current content revision
+and processor version.
+
+Backfill execution reuses `enqueueFeedbackProcessing`, ensuring that
+backfilled records follow the same processing contract as newly
+captured feedback.
+
+The implementation supports:
+
+- Dry-run execution by default.
+- Explicit execution through `--apply`.
+- Workspace-specific processing.
+- Bounded transaction sizes.
+- Concurrent execution through `FOR UPDATE SKIP LOCKED`.
+- Existing job detection.
+- Transactional job and outbox creation.
+- Existing retry, recovery and replay mechanisms.
+
+### Backfill architecture
+
+```mermaid
+flowchart TD
+    A[Operator backfill command] --> B[Validate workspace and batch size]
+    B --> C[Find eligible feedback records]
+    C --> D{Dry run?}
+
+    D -->|Yes| E[Report eligible records without writes]
+    D -->|No| F[Lock bounded batch using SKIP LOCKED]
+
+    F --> G[Recheck existing processing jobs]
+    G --> H{Current job exists?}
+
+    H -->|Yes| I[Skip feedback]
+    H -->|No| J[Enqueue feedback processing]
+
+    J --> K[(Processing job)]
+    J --> L[(Transactional outbox)]
+
+    K --> M[Commit transaction]
+    L --> M
+
+    M --> N[Outbox relay]
+    N --> O[RabbitMQ]
+    O --> P[Processing worker]
+    P --> Q[(Processing result and receipt)]
+```
+
+### Operator configuration
+
+| Option           | Behavior                       |
+| ---------------- | ------------------------------ |
+| `--workspace-id` | Required workspace UUID        |
+| `--batch-size`   | Number of records per batch    |
+| `--apply`        | Enable processing job creation |
+| Default mode     | Dry run                        |
+| Default batch    | 50 records                     |
+| Maximum batch    | 500 records                    |
+
+Each invocation processes one bounded batch.
+
+Operators can repeat execution until no eligible feedback remains.
+Records temporarily skipped because of concurrent locks can be
+processed by subsequent executions.
+
+### Dry-run verification
+
+The backfill command was initially executed without `--apply`.
+
+```bash
+env -u DATABASE_URL node --env-file=.env \
+  apps/api/scripts/backfill-feedback-processing.mjs \
+  --workspace-id "$WORKSPACE_ID" \
+  --batch-size 50
+```
+
+The command identified eligible feedback without creating processing
+jobs or outbox events.
+
+The original feedback remained accessible through the existing
+application workflows.
+
+### Backfill execution
+
+Processing was enabled explicitly.
+
+```bash
+env -u DATABASE_URL node --env-file=.env \
+  apps/api/scripts/backfill-feedback-processing.mjs \
+  --workspace-id "$WORKSPACE_ID" \
+  --batch-size 50 \
+  --apply
+```
+
+The backfill scheduled eligible records through the transactional
+outbox.
+
+The existing relay published the events to RabbitMQ, and the existing
+worker completed processing.
+
+No dedicated backfill queue or additional processing worker was
+required.
+
+### Repeated execution verification
+
+The backfill command was executed again after eligible records had
+been scheduled.
+
+| Execution            | Observed behavior                   |
+| -------------------- | ----------------------------------- |
+| Dry run              | Eligible records identified         |
+| Initial application  | Missing processing jobs scheduled   |
+| Repeated application | Existing processing jobs preserved  |
+| Final verification   | No competing original jobs detected |
+
+Repeated execution did not create additional jobs for an existing
+feedback revision and processor version.
+
+### Existing job handling
+
+| Existing state                  | Backfill behavior         |
+| ------------------------------- | ------------------------- |
+| No processing job               | Schedule processing       |
+| Pending                         | Skip                      |
+| Processing                      | Skip                      |
+| Retrying                        | Skip                      |
+| Completed                       | Skip                      |
+| Failed                          | Skip                      |
+| Previous content revision only  | Schedule current revision |
+| Previous processor version only | Schedule current version  |
+
+Failed jobs remain subject to the existing authorized replay policy.
+
+Backfill cannot be used to bypass retry limits or manual replay
+authorization.
+
+### Concurrent editing verification
+
+A synthetic legacy feedback record was edited while backfill
+execution was being exercised.
+
+```mermaid
+sequenceDiagram
+    participant Operator
+    participant API
+    participant DB as PostgreSQL
+    participant Relay
+    participant Worker
+
+    Operator->>DB: Select legacy feedback for backfill
+
+    alt Backfill acquires lock first
+        Operator->>DB: Create revision 1 job and outbox event
+        Operator->>DB: Commit transaction
+        API->>DB: Save content revision 2
+        API->>DB: Create revision 2 job and outbox event
+    else Edit acquires lock first
+        API->>DB: Lock and update feedback
+        Operator->>DB: Skip locked feedback
+        API->>DB: Commit revision 2 and processing job
+    end
+
+    Relay->>Worker: Deliver scheduled processing events
+    Worker->>DB: Validate current content revision
+    Worker->>DB: Persist current processing result
+
+    Note over DB: Revision 2 remains authoritative
+```
+
+The edited feedback retained its current content revision and
+eventually received a completed processing result for revision 2.
+
+Historical processing results remained subject to the existing
+revision validation and stale-result protection mechanisms.
+
+### Automated verification
+
+Integration tests verified:
+
+- Dry runs create no processing jobs or outbox events.
+- Repeated execution schedules eligible feedback exactly once.
+- Workspace boundaries are preserved.
+- Completed and failed jobs remain unchanged.
+- Concurrent backfill executions do not create competing jobs.
+- Locked feedback records are skipped.
+- Edited feedback retains its current processing revision.
+- Configured batch sizes are respected.
+- Invalid batch sizes are rejected.
+
+### Final database verification
+
+Database inspection confirmed that no competing original processing
+jobs existed for the same combination of:
+
+- Workspace ID.
+- Feedback ID.
+- Content revision.
+- Processor version.
+
+Authorized replay jobs were excluded from this uniqueness
+verification because replay intentionally creates a separate job
+with explicit failure lineage.
+
+### Verified guarantees
+
+- Existing feedback remains usable before and during backfill.
+- Backfill preserves original feedback content.
+- Job creation and outbox publication intent are atomic.
+- Repeated execution is idempotent.
+- Concurrent executions safely coordinate through PostgreSQL row locks.
+- Backfill does not interfere with authorized replay.
+- Current feedback revisions remain authoritative.
+- Backfilled records use the existing processing infrastructure.
+- Processing results are visible through the existing API and
+  feedback detail page.
+
+Result: PASS.
