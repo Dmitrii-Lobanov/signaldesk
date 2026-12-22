@@ -1,10 +1,16 @@
 # Feedback processing acceptance criteria
 
-Status: planned; scenarios have not been executed.
-Date: 2026-10-29.
-Scope: Epic 1, Step 6.
+Status: Epic 4 implementation complete, final evidence review in progress.
+Original specification date: 2026-10-29.
+Verification review: 2026-12-21.
 
-Design: [Feedback processing](../FEEDBACK_PROCESSING.md).
+Scope:
+
+- Epic 4 — Durable event processing, A01–A19.
+- Epic 4.1 — Real-time processing updates, A20–A23.
+
+Design and implementation evidence:
+[Feedback processing](../FEEDBACK_PROCESSING.md).
 
 ## Purpose
 
@@ -28,6 +34,115 @@ For every executed scenario, record:
 - Pass/fail outcome and remaining limitations.
 
 Do not include secrets or raw customer data.
+
+## Epic 4 acceptance matrix
+
+The following matrix summarizes implementation and verification
+evidence for the durable feedback processing milestone.
+
+### Status definitions
+
+- PASS — The relevant behavior has been verified through automated
+  tests, controlled local failure injection or manual acceptance testing.
+- PARTIAL — Supporting behavior has been demonstrated, but the complete
+  acceptance scenario or required measurement is missing.
+- PLANNED — The scenario belongs to a subsequent implementation milestone.
+
+### Verification results
+
+| ID  | Scenario                          | Status  | Evidence                                     |
+| --- | --------------------------------- | ------- | -------------------------------------------- |
+| A01 | Atomic capture                    | PARTIAL | Transactional capture and rollback coverage  |
+| A02 | Repeated capture request          | PASS    | Reliable changes API integration tests       |
+| A03 | Worker outage                     | PARTIAL | Pending processing and recovery verification |
+| A04 | Broker outage                     | PARTIAL | Durable outbox and reconnect verification    |
+| A05 | Relay crash after publication     | PASS    | Duplicate publication recovery               |
+| A06 | Worker crash before commit        | PASS    | Durable interrupted-attempt recovery         |
+| A07 | Worker crash after commit         | PASS    | Receipt-based duplicate suppression          |
+| A08 | Database unavailable              | PASS    | Isolated database connectivity interruption  |
+| A09 | Temporary processing failure      | PASS    | Controlled retry and successful recovery     |
+| A10 | Attempts exhausted                | PASS    | Terminal failure and quarantine verification |
+| A11 | Broker unavailable during handoff | PASS    | Isolated reliability verification            |
+| A12 | Invalid message                   | PARTIAL | Malformed message quarantine implementation  |
+| A13 | Stale result and expired lease    | PASS    | Revision and lease fencing verification      |
+| A14 | Concurrent delivery and recovery  | PASS    | Concurrent worker and scheduler verification |
+| A15 | Authorized replay                 | PASS    | Replay integration and manual verification   |
+| A16 | Exact-duplicate candidates        | PASS    | Database, API and browser verification       |
+| A17 | Existing feedback backfill        | PASS    | Idempotency and concurrent edit verification |
+| A18 | Container and broker restart      | PASS    | Persistent queue and outbox recovery         |
+| A19 | Automatic status refresh          | PASS    | Playwright and browser verification          |
+
+### Additional reliability verification
+
+| Scenario                        | Status |
+| ------------------------------- | ------ |
+| Graceful active worker shutdown | PASS   |
+| Graceful idle relay shutdown    | PASS   |
+| Graceful idle recorder shutdown | PASS   |
+| Workspace admission control     | PASS   |
+| Concurrent admission requests   | PASS   |
+| Processing queue overflow       | PASS   |
+| Rejected publication recovery   | PASS   |
+
+### Evidence requiring completion
+
+#### A01 — Atomic capture
+
+Existing integration coverage verifies successful transactional
+capture, duplicate request handling, edit rollback and capacity
+rejection.
+
+The remaining acceptance evidence requires a controlled failure during
+the creation audit or initial outbox write and verification that all
+four originating records are absent after rollback.
+
+#### A03 — Worker outage
+
+Existing verification demonstrates pending feedback visibility and
+successful processing after worker restoration.
+
+The remaining evidence requires capturing 20 feedback records during
+a worker outage, validating manual workflows and recording the
+measured recovery duration.
+
+#### A04 — Broker outage
+
+Existing verification demonstrates durable publication intent,
+reconnection and recovery after broker interruption.
+
+The remaining evidence requires capturing 20 feedback records during
+a broker outage and verifying successful publication and completion
+after restoration.
+
+#### A12 — Invalid message
+
+The implementation includes durable operator-only quarantine and
+malformed failure reconciliation.
+
+The remaining evidence requires consolidated verification of malformed
+JSON, unsupported schema versions and mismatched workspace identities,
+including isolation and subsequent healthy processing.
+
+### Evidence references
+
+- [Processing design and verification](../FEEDBACK_PROCESSING.md)
+- [Reliable API changes](../../apps/api/test/reliable-changes.e2e-spec.ts)
+- [Backfill and duplicate detection](../../apps/api/test/processing-backfill.e2e-spec.ts)
+- [Processing capacity](../../apps/api/test/processing-capacity.e2e-spec.ts)
+- [Reliability verification](../../apps/api/scripts/testing/verify-processing-reliability.mjs)
+- [Browser verification](../../apps/web/e2e/reliable-feedback.spec.mjs)
+
+### Epic 4.1 acceptance scope
+
+| ID  | Scenario                            | Status  |
+| --- | ----------------------------------- | ------- |
+| A20 | Real-time processing notifications  | PLANNED |
+| A21 | Streaming interruption and recovery | PLANNED |
+| A22 | Streaming authorization             | PLANNED |
+| A23 | Multiple API instances              | PLANNED |
+
+Epic 4.1 scenarios do not form part of the Epic 4 implementation
+completion criteria.
 
 ## A01 — Atomic capture
 
@@ -356,20 +471,135 @@ instances without requiring sticky sessions.
 
 ## Timing and capacity
 
-Before implementation verification, record:
+### Runtime configuration
 
-- Worker concurrency and prefetch.
-- Lease duration and renewal interval.
-- Scheduler and relay polling intervals.
-- Retry delays and jitter bounds.
-- Outbox and queue capacity limits.
-- Automated test timeouts.
+| Setting                        | Value                       |
+| ------------------------------ | --------------------------- |
+| Worker concurrency             | 1 delivery per process      |
+| Consumer subscription prefetch | Not applicable to basic.get |
+| Relay publication concurrency  | 1 publication per process   |
+| Processing lease duration      | 30 seconds                  |
+| Lease renewal                  | None                        |
+| Publication lease duration     | 30 seconds                  |
+| Idle relay polling interval    | 1 second                    |
+| Idle worker polling interval   | 1 second                    |
+| Publisher confirmation timeout | 10 seconds                  |
+| PostgreSQL connection timeout  | 5 seconds                   |
+| PostgreSQL statement timeout   | 10 seconds                  |
+| Maximum application attempts   | 5                           |
+| Automatic retry base delays    | 5s, 30s, 120s, 600s         |
+| Automatic retry jitter         | 0–20% additional delay      |
+| Reconnect backoff              | Exponential, capped at 30s  |
+| Browser polling interval       | 5 seconds                   |
+| Workspace admission limit      | 10,000 outstanding jobs     |
+| RabbitMQ queue policy target   | 10,000 ready messages       |
+| RabbitMQ overflow behavior     | reject-publish              |
+| Default backfill batch         | 50                          |
+| Maximum backfill batch         | 500                         |
 
-Tests must use bounded waits derived from those settings.
-Replace timing placeholders with measured evidence before release.
+### Automated verification timeouts
 
-A full outbox or queue must cause explicit backpressure or rejection.
-The system must not silently discard previously accepted work.
+| Verification                       | Timeout     |
+| ---------------------------------- | ----------- |
+| Default reliability condition wait | 15 seconds  |
+| Default child process completion   | 20 seconds  |
+| Docker Compose operation           | 150 seconds |
+| Browser feedback journey           | 120 seconds |
+| Browser polling detection          | 12 seconds  |
+| Browser polling inactivity check   | 6.5 seconds |
+
+Timeouts are verification bounds. Measured recovery durations must be
+recorded independently where required by an acceptance scenario.
+
+### Backpressure requirements
+
+New processing requests exceeding workspace admission capacity must
+return HTTP 503 and roll back their originating transaction.
+
+Existing accepted processing work must retain its recovery and
+terminal failure handoff paths.
+
+RabbitMQ queue overflow must reject additional publications while
+preserving existing queued work.
+
+An unconfirmed publication must remain recoverable through the
+transactional outbox.
+
+Workspace admission and ready-message limits do not establish a
+global byte-based storage limit.
+
+### Reliability environment
+
+The dedicated acceptance infrastructure is defined in
+`compose.processing-test.yaml`.
+
+| Component       | Configuration              |
+| --------------- | -------------------------- |
+| PostgreSQL      | postgres:18-alpine         |
+| PostgreSQL port | 5548                       |
+| Database        | signaldesk_processing_test |
+| RabbitMQ        | rabbitmq:4-management      |
+| RabbitMQ port   | 5674                       |
+| Management port | 15674                      |
+| Storage         | Persistent Docker volumes  |
+
+### Reproduction
+
+Build the processing implementation:
+
+```bash
+npm run build --workspace=apps/api
+```
+
+Start the isolated infrastructure:
+
+```bash
+docker compose \
+  -p signaldesk-processing-test \
+  -f compose.processing-test.yaml \
+  up -d --wait
+```
+
+Apply migrations against the isolated reliability database using
+its test-only database URL.
+
+Ensure the isolated queues contain no pending deliveries and no
+independent workers or relays are running.
+
+Run the dedicated reliability scenarios:
+
+```bash
+node apps/api/scripts/testing/verify-processing-reliability.mjs
+```
+
+Run the standard regression suite:
+
+```bash
+bash scripts/verify-project.sh
+```
+
+The dedicated reliability harness requires Docker and the isolated
+RabbitMQ environment. It is executed separately from the standard
+project verification suite.
+
+### Verification record
+
+| Property                   | Value                |
+| -------------------------- | -------------------- |
+| Implementation commit      | `77c72c4`            |
+| Reliability tooling commit | `8bd934f`            |
+| Verification platform      | Local Docker Compose |
+| Node.js version            | `<record-version>`   |
+| PostgreSQL version         | `<record-version>`   |
+| PostgreSQL image ID        | `<record-image-id>`  |
+| RabbitMQ version           | `<record-version>`   |
+| RabbitMQ image ID          | `<record-image-id>`  |
+| Project verification       | PASS                 |
+| Reliability verification   | PASS                 |
+
+The verification record applies to the final consolidated local
+verification run. Earlier scenario-specific evidence remains in the
+processing design document.
 
 ## Scope boundary
 

@@ -116,23 +116,103 @@ HTTPS, rolled back, and restored using documented procedures.
 
 ## Epic 4 — Build durable event processing
 
-- [ ] Define versioned event envelopes with event ID, workspace ID,
-      feedback ID, feedback version, timestamp, and correlation ID.
-- [ ] Add a PostgreSQL transactional outbox.
-- [ ] Save feedback, audit history, and its event in one transaction.
-- [ ] Add RabbitMQ with persistent storage.
-- [ ] Build a separate outbox relay with safe claiming, publisher
-      confirms, and handling for unroutable messages.
-- [ ] Build a separate processing worker.
-- [ ] Commit processing results before acknowledging messages.
-- [ ] Deduplicate completed events within the result transaction.
-- [ ] Normalize incoming data and identify exact duplicates while
-      preserving source records.
-- [ ] Persist processing status and reject stale results.
-- [ ] Add bounded concurrency and graceful shutdown.
+**Status: implementation complete.**
 
-Completion: manually captured feedback passes through a durable
-background workflow with inspectable processing status.
+The durable background processing workflow is implemented and
+available through the feedback application.
+
+### Event and persistence architecture
+
+- [x] Define versioned event envelopes with event ID, workspace ID,
+      feedback ID, content revision, timestamp and correlation ID.
+- [x] Add a PostgreSQL transactional outbox.
+- [x] Save feedback, audit history, processing jobs and initial events
+      within the originating transaction.
+- [x] Add RabbitMQ with persistent storage.
+- [x] Build a separate outbox relay with safe claiming, publisher
+      confirms and mandatory routing.
+- [x] Build a separate processing worker.
+- [x] Commit processing results before acknowledging messages.
+- [x] Deduplicate completed processing events using transactional
+      receipts.
+
+### Processing correctness and recovery
+
+- [x] Normalize feedback and persist versioned derived information.
+- [x] Identify exact-duplicate candidates within workspace boundaries
+      while preserving original records.
+- [x] Persist processing status and reject stale results.
+- [x] Add durable processing leases and ownership validation.
+- [x] Recover expired leases and interrupted attempts.
+- [x] Implement bounded automatic retries with jitter.
+- [x] Persist terminal failures through the transactional outbox.
+- [x] Quarantine malformed and unsupported messages.
+- [x] Support authorized and idempotent manual replay.
+- [x] Add bounded concurrency and graceful shutdown.
+- [x] Add workspace processing admission limits.
+- [x] Provide configurable RabbitMQ queue overflow protection.
+
+### Application integration
+
+- [x] Expose revision-aware processing status.
+- [x] Display processing state on the feedback detail page.
+- [x] Display processing history and failed attempts.
+- [x] Allow authorized editors to retry failed processing.
+- [x] Refresh active processing status automatically.
+- [x] Preserve unsaved editing drafts during automatic refresh.
+- [x] Display exact-duplicate candidate counts.
+- [x] Provide controlled and repeatable existing feedback backfill.
+
+### Verification
+
+- [x] Verify transactional processing and request idempotency.
+- [x] Verify relay and worker crash recovery.
+- [x] Verify database connectivity interruption and recovery.
+- [x] Verify delayed retries and terminal failure handling.
+- [x] Verify durable terminal failure handoff during broker outage.
+- [x] Verify stale-result rejection and expired-lease fencing.
+- [x] Verify concurrent delivery and recovery coordination.
+- [x] Verify authorized replay and duplicate suppression.
+- [x] Verify exact-duplicate detection and existing feedback backfill.
+- [x] Verify persistent infrastructure restart recovery.
+- [x] Verify automatic processing status refresh.
+- [x] Verify graceful shutdown and processing admission limits.
+- [x] Verify queue overflow rejection and publication recovery.
+
+### Remaining acceptance evidence
+
+- [ ] A01 — Record controlled creation audit or outbox write rollback.
+- [ ] A03 — Record the 20-item worker outage and recovery duration.
+- [ ] A04 — Record the 20-item broker outage and recovery result.
+- [ ] A12 — Consolidate invalid message and workspace isolation evidence.
+
+### Completion outcome
+
+Manually captured feedback passes through a durable background
+workflow with inspectable processing status, automatic failure
+recovery and authorized manual replay.
+
+The implementation uses at-least-once message delivery and protects
+committed processing effects through transactional receipts, revision
+validation and durable processing leases.
+
+The application remains usable during processing interruptions within
+configured admission and infrastructure capacity.
+
+### References
+
+- [Feedback processing architecture and verification](FEEDBACK_PROCESSING.md)
+- [Processing acceptance criteria](operations/PROCESSING_ACCEPTANCE.md)
+- [Isolated reliability infrastructure](../compose.processing-test.yaml)
+
+### Subsequent work
+
+Real-time processing notifications, streaming authorization,
+reconnection reconciliation and multi-instance notification delivery
+are assigned to Epic 4.1.
+
+Production workload sizing, storage retention, multi-host availability
+and disaster recovery require separate operational validation.
 
 ## Epic 4.1 — Introduce real-time processing updates
 

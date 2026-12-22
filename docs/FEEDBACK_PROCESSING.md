@@ -1,8 +1,21 @@
 # Feedback processing design
 
-Status: planned, not implemented.
-Date: 2026-10-29.
-Scope: Epic 1, Steps 4 and 5.
+Status: implemented.
+Original design date: 2026-10-29.
+Implementation milestone: Epic 4 — Build durable event processing.
+Verification review: 2026-12-21.
+
+This document describes the implemented asynchronous feedback
+processing architecture, persistence guarantees, failure recovery
+mechanisms and local verification evidence.
+
+The original design was established during Epic 1 and implemented
+during Epic 4.
+
+Acceptance criteria and verification status are maintained in
+[Processing acceptance](operations/PROCESSING_ACCEPTANCE.md).
+
+Real-time processing notifications are planned separately in Epic 4.1.
 
 ## User outcome
 
@@ -414,16 +427,35 @@ Use durable direct exchanges and durable queues:
 | signaldesk.processing | feedback.processing.requested.v1 | signaldesk.feedback.processing.v1     |
 | signaldesk.failures   | feedback.processing.failed.v1    | signaldesk.feedback.processing.dlq.v1 |
 
-Use persistent messages, manual consumer acknowledgements, publisher
-confirms, mandatory publishing, and bounded prefetch.
+The relay publishes persistent messages using publisher confirms and
+mandatory routing.
+
+The processing worker and failure recorder retrieve deliveries through
+sequential RabbitMQ `basic.get` operations with manual acknowledgements.
+
+Each process handles one delivery at a time. Consumer subscription
+prefetch is not applicable to this retrieval model.
+
+The processing and failure queues are durable classic queues.
+
+Queue capacity can be configured through RabbitMQ policies using
+`max-length` and `reject-publish` overflow behavior.
+
+Rejected publications remain recoverable through the transactional
+outbox and publication lease mechanism.
 
 The DLQ is consumed by the failure recorder. The database retains
 inspection history after the queue message is acknowledged.
 
-Select and verify queue type and broker redelivery policies during
-implementation. Do not rely on default dead-letter behavior for lossless
-transfer. A single broker on one EC2 host does not provide host-level
-high availability.
+Terminal failure delivery uses an explicit transactional failure
+outbox event. The failure recorder persists the resulting quarantine
+record before acknowledging the delivery.
+
+The implementation does not depend on implicit broker dead-letter
+forwarding for durable terminal failure transfer.
+
+A single broker on one EC2 host does not provide host-level high
+availability.
 
 ## Temporary failures and delayed retries
 
@@ -2297,3 +2329,655 @@ with explicit failure lineage.
   feedback detail page.
 
 Result: PASS.
+
+## A11 — Broker unavailable during terminal failure handoff
+
+Result: PASS.
+
+### Objective
+
+Verify that terminal processing failures remain durable when RabbitMQ
+becomes unavailable after a worker has acquired its processing lease
+and before the terminal failure transaction completes.
+
+### Verification environment
+
+The scenario was exercised using isolated PostgreSQL and RabbitMQ
+containers with persistent storage.
+
+A test-only Node.js module hook introduced a controlled retryable
+failure and paused the worker after acquisition of its final processing
+attempt.
+
+The automated scenario initialized the synthetic processing job at
+attempt 5 to exercise the terminal handoff boundary independently of
+the full retry schedule.
+
+Production worker source files remained unchanged.
+
+### Failure sequence
+
+```mermaid
+sequenceDiagram
+    participant Test as Test orchestrator
+    participant Worker
+    participant DB as PostgreSQL
+    participant MQ as RabbitMQ
+    participant Relay
+    participant Recorder as Failure recorder
+
+    Relay->>MQ: Publish processing event
+    MQ->>Worker: Deliver attempt 5
+    Worker->>DB: Commit processing lease
+
+    Test->>MQ: Stop broker
+
+    Worker->>DB: Begin terminal failure transaction
+    Worker->>DB: Persist terminal failure
+    Worker->>DB: Persist failure outbox event
+    Worker->>DB: Persist original event receipt
+    Worker->>DB: Commit transaction
+
+    Worker--xMQ: Acknowledgement unavailable
+
+    Test->>DB: Verify durable failure handoff
+
+    Test->>MQ: Restore broker
+
+    MQ->>Worker: Redeliver original processing event
+    Worker->>DB: Find existing receipt
+    Worker->>MQ: Acknowledge duplicate
+
+    Relay->>MQ: Publish stored failure envelope
+    MQ->>Recorder: Deliver failure envelope
+    Recorder->>DB: Persist quarantine record
+    Recorder->>MQ: Acknowledge failure
+```
+
+### Observed database state
+
+| Property                  | Before failure | During outage | After recovery |
+| ------------------------- | -------------- | ------------- | -------------- |
+| Processing status         | processing     | failed        | failed         |
+| Processing attempt        | 5              | 5             | 5              |
+| Active processing lease   | Yes            | No            | No             |
+| Processing receipts       | 0              | 1             | 1              |
+| Recorded failed attempts  | 0              | 1             | 1              |
+| Outbox events             | 1              | 2             | 2              |
+| Unpublished outbox events | 0              | 1             | 0              |
+| Quarantine records        | 0              | 0             | 1              |
+
+The isolated scenario seeded the final attempt directly. Its failed
+attempt count therefore represents the injected terminal attempt only.
+
+### Verified guarantees
+
+- Terminal failure state survives broker unavailability.
+- Failure history and failure publication intent commit atomically.
+- The original event receipt commits with the terminal failure.
+- Original delivery recovery does not duplicate failure effects.
+- Failure publication resumes after broker restoration.
+- The failure recorder persists exactly one quarantine record.
+- Processing inspection remains available through PostgreSQL.
+- No sixth automatic processing attempt is created.
+
+### Automated verification
+
+The scenario is maintained in:
+
+- `apps/api/scripts/testing/processing-test-hook.mjs`
+- `apps/api/scripts/testing/verify-processing-reliability.mjs`
+- `compose.processing-test.yaml`
+
+Result: PASS.
+
+## A18 — Container and broker restart verification
+
+Result: PASS.
+
+### Objective
+
+Verify recovery of accepted processing work after restarting
+application processes and infrastructure containers while retaining
+persistent storage.
+
+### Verification dataset
+
+Two independent synthetic feedback records were prepared.
+
+| Record | State before restart                    |
+| ------ | --------------------------------------- |
+| A      | Processing event published to RabbitMQ  |
+| B      | Processing event retained in the outbox |
+
+The processing worker remained stopped while the test established
+both persistence boundaries.
+
+### Recovery sequence
+
+```mermaid
+sequenceDiagram
+    participant API
+    participant DB as PostgreSQL
+    participant Relay
+    participant MQ as RabbitMQ
+    participant Worker
+
+    API->>DB: Commit feedback A and outbox event A
+    Relay->>MQ: Publish persistent event A
+    MQ-->>Relay: Publisher confirmation
+    Relay->>DB: Record publication A
+
+    API->>DB: Commit feedback B and outbox event B
+
+    Note over DB,MQ: Restart containers with storage retained
+
+    DB-->>Relay: Unpublished event B remains available
+    MQ-->>Worker: Persistent event A remains available
+
+    Relay->>MQ: Publish event B
+
+    MQ->>Worker: Deliver event A
+    Worker->>DB: Commit result A and receipt A
+    Worker->>MQ: Acknowledge event A
+
+    MQ->>Worker: Deliver event B
+    Worker->>DB: Commit result B and receipt B
+    Worker->>MQ: Acknowledge event B
+```
+
+### Observed final state
+
+| Property                  | Published record | Unpublished record |
+| ------------------------- | ---------------- | ------------------ |
+| Processing status         | completed        | completed          |
+| Processing attempt        | 1                | 1                  |
+| Processing results        | 1                | 1                  |
+| Processing receipts       | 1                | 1                  |
+| Failed attempts           | 0                | 0                  |
+| Unpublished outbox events | 0                | 0                  |
+| Active processing leases  | 0                | 0                  |
+
+### Verified guarantees
+
+- Persistent RabbitMQ messages survive broker restart.
+- Unpublished PostgreSQL outbox events survive database restart.
+- The relay resumes publication of accepted pending work.
+- The worker completes recovered deliveries.
+- Each delivery produces one committed processing result.
+- Restart recovery preserves processing attempt identity.
+- No manual replay is required.
+
+### Scope limitation
+
+The scenario preserves PostgreSQL and RabbitMQ storage.
+
+Permanent disk loss, complete host loss, multi-host failover and
+regional disaster recovery require separate infrastructure
+verification.
+
+Result: PASS.
+
+## A19 — Automatic processing status refresh
+
+Result: PASS.
+
+### Objective
+
+Verify that active background processing becomes visible to users
+without manually reloading the feedback detail page or losing unsaved
+editing state.
+
+### Implementation
+
+The feedback detail page uses authenticated processing status
+requests through a Next.js server action.
+
+Polling is enabled while the current processing state is:
+
+- `pending`
+- `processing`
+- `retrying`
+
+Polling stops when processing reaches a terminal state or no active
+processing job exists.
+
+### Polling behavior
+
+```mermaid
+flowchart TD
+    A[Open feedback detail] --> B[Load processing status]
+    B --> C{Active processing state?}
+
+    C -->|No| D[Display current status]
+    C -->|Yes| E{Document visible?}
+
+    E -->|No| F[Pause polling]
+    F -->|Visibility restored| G[Fetch latest status]
+
+    E -->|Yes| H[Wait five seconds]
+    H --> G
+
+    G --> I[Update processing panel]
+    I --> J{History changed?}
+
+    J -->|Yes| K[Refresh server-rendered history]
+    J -->|No| L[Preserve current page state]
+
+    K --> L
+    L --> C
+```
+
+### Automated browser verification
+
+The existing Playwright feedback journey was extended to verify:
+
+- Active status requests occur automatically.
+- The automatic refresh message is displayed.
+- Polling pauses when the document becomes hidden.
+- Polling resumes when visibility is restored.
+- An unsaved editing draft survives polling.
+- Successful processing becomes visible automatically.
+- Processing history reflects the updated outcome.
+- Polling stops after successful completion.
+
+The automated visibility scenario simulates the Page Visibility API
+in Chromium. Worker completion is simulated through the isolated
+browser-test database.
+
+### User-visible guarantees
+
+- Processing status remains inspectable throughout the workflow.
+- Users can continue editing feedback while processing runs.
+- Automatic refresh preserves unsaved editing drafts.
+- Background tabs avoid unnecessary polling.
+- Completed jobs stop generating periodic status requests.
+- Manual refresh remains available.
+
+### Future evolution
+
+Authenticated polling establishes the Epic 4 baseline.
+
+Epic 4.1 introduces Server-Sent Events, reconnection reconciliation
+and polling fallback while retaining the existing processing status API.
+
+Result: PASS.
+
+## Graceful shutdown and bounded concurrency verification
+
+Result: PASS.
+
+### Objective
+
+Verify that termination signals stop additional delivery acquisition
+while allowing active processing to complete safely.
+
+### Worker shutdown sequence
+
+```mermaid
+sequenceDiagram
+    participant MQ as RabbitMQ
+    participant Worker
+    participant DB as PostgreSQL
+    participant OS as Operating system
+
+    MQ->>Worker: Deliver event A
+    Worker->>DB: Commit processing lease A
+
+    Note over MQ: Event B remains queued
+
+    OS->>Worker: SIGTERM
+    Worker->>Worker: Stop additional delivery acquisition
+
+    Worker->>DB: Commit result A and receipt A
+    Worker->>MQ: Acknowledge event A
+    Worker->>MQ: Close connection
+    Worker-->>OS: Exit successfully
+
+    Note over MQ: Event B remains available
+
+    MQ->>Worker: Deliver event B to replacement worker
+    Worker->>DB: Commit result B and receipt B
+    Worker->>MQ: Acknowledge event B
+```
+
+### Observed behavior
+
+| Component        | Scenario                   | Result |
+| ---------------- | -------------------------- | ------ |
+| Worker           | SIGTERM during active work | PASS   |
+| Worker           | Additional queued delivery | PASS   |
+| Relay            | SIGTERM while idle         | PASS   |
+| Failure recorder | SIGTERM while idle         | PASS   |
+
+The active worker completed its current processing transaction and
+acknowledged its delivery before exiting successfully.
+
+The second delivery remained pending and was subsequently completed
+by another worker execution.
+
+### Concurrency model
+
+| Component         | Concurrent operations per process |
+| ----------------- | --------------------------------- |
+| Processing worker | 1 delivery                        |
+| Outbox relay      | 1 publication                     |
+| Failure recorder  | 1 delivery                        |
+
+Sequential `basic.get` operations bound worker delivery concurrency.
+
+Multiple worker processes may operate concurrently. PostgreSQL row
+locking, durable leases and processing receipts coordinate ownership
+and committed effects.
+
+### Scope limitation
+
+The shutdown verification covers active worker processing and idle
+relay and failure recorder termination.
+
+Forced termination remains subject to durable lease recovery and
+message redelivery.
+
+Result: PASS.
+
+## Capacity protection and backpressure
+
+Result: PASS for verified local admission and queue overflow scenarios.
+
+### Objective
+
+Prevent new work from exceeding configured processing admission
+limits while preserving previously accepted processing work.
+
+### Workspace admission control
+
+The API enforces a configurable limit on outstanding processing jobs
+per workspace.
+
+The default configuration is:
+
+```dotenv
+PROCESSING_MAX_OUTSTANDING_JOBS=10000
+```
+
+Capacity admission is serialized using a transaction-scoped PostgreSQL
+advisory lock derived from the workspace identifier.
+
+Outstanding work includes:
+
+- Pending processing jobs.
+- Processing jobs with active claims.
+- Jobs awaiting automatic retries.
+- Jobs with unpublished outbox events.
+
+The admission check executes within the originating transaction.
+
+When capacity is exhausted, the API returns HTTP 503 and rolls back
+the attempted operation.
+
+Previously accepted processing jobs retain their existing retry,
+recovery and failure handoff mechanisms.
+
+### Admission flow
+
+```mermaid
+flowchart TD
+    A[New processing request] --> B[Begin transaction]
+    B --> C[Acquire workspace advisory lock]
+    C --> D[Count outstanding processing jobs]
+    D --> E{Capacity available?}
+
+    E -->|Yes| F[Create processing job]
+    F --> G[Insert transactional outbox event]
+    G --> H[Commit originating transaction]
+
+    E -->|No| I[Return service unavailable]
+    I --> J[Roll back originating transaction]
+```
+
+### RabbitMQ queue capacity
+
+Queue capacity is configured using a RabbitMQ policy.
+
+| Setting         | Configured target |
+| --------------- | ----------------- |
+| Ready messages  | 10,000 per queue  |
+| Overflow policy | reject-publish    |
+
+The policy applies to both processing and failure queues.
+
+The configuration script is:
+
+```bash
+bash scripts/configure-processing-queue-capacity.sh development 10000
+```
+
+Deployment environments must independently apply and verify the
+corresponding broker policy.
+
+### Queue overflow verification
+
+The isolated processing queue capacity was temporarily reduced to one
+ready message.
+
+Two synthetic feedback records were accepted.
+
+The first publication filled the queue. The second publication received
+a negative publisher confirmation.
+
+The second event remained unpublished in PostgreSQL.
+
+After the worker consumed the first message and the publication lease
+expired, the relay reclaimed and successfully published the second
+event.
+
+```mermaid
+sequenceDiagram
+    participant DB as PostgreSQL
+    participant Relay
+    participant MQ as RabbitMQ
+    participant Worker
+
+    Relay->>MQ: Publish event A
+    MQ-->>Relay: Publisher confirmation
+    Relay->>DB: Record publication A
+
+    Relay->>MQ: Publish event B
+    MQ-->>Relay: Negative publisher confirmation
+
+    Note over DB: Event B remains unpublished
+
+    MQ->>Worker: Deliver event A
+    Worker->>DB: Commit result A
+    Worker->>MQ: Acknowledge event A
+
+    Note over DB: Publication lease expires
+
+    Relay->>DB: Reclaim event B
+    Relay->>MQ: Republish event B
+    MQ-->>Relay: Publisher confirmation
+    Relay->>DB: Record publication B
+
+    MQ->>Worker: Deliver event B
+    Worker->>DB: Commit result B
+    Worker->>MQ: Acknowledge event B
+```
+
+### Verified behavior
+
+- Requests exceeding workspace admission capacity return HTTP 503.
+- Rejected captures leave no partially accepted feedback.
+- Concurrent capture requests respect the configured admission limit.
+- Admission resumes when outstanding work decreases.
+- Queue overflow rejects additional publications.
+- Previously accepted queue messages remain available.
+- Rejected publications retain their durable outbox records.
+- Publication resumes after capacity becomes available.
+- Both synthetic feedback records eventually complete.
+
+### Capacity limitations
+
+The current admission limit bounds outstanding processing jobs per
+workspace.
+
+It does not establish a global PostgreSQL storage limit, a byte-based
+outbox limit or a retention policy for historical processing records.
+
+RabbitMQ ready-message limits do not bound total disk usage or
+unacknowledged deliveries.
+
+The configured limits are initial engineering defaults. Production
+capacity requires workload measurements, storage monitoring and
+operational alerting.
+
+## Epic 4 — Implemented architecture
+
+Epic 4 establishes a durable asynchronous processing pipeline for
+manually captured feedback.
+
+### End-to-end architecture
+
+```mermaid
+flowchart TD
+    User[User] --> Web[Next.js frontend]
+    Web --> API[NestJS API]
+
+    API --> Auth[Authentication and workspace authorization]
+    Auth --> Capacity[Workspace admission control]
+
+    subgraph PostgreSQL
+        Feedback[(Feedback)]
+        Audit[(Audit events)]
+        Jobs[(Processing jobs)]
+        Outbox[(Transactional outbox)]
+        Attempts[(Processing attempts)]
+        Receipts[(Processing receipts)]
+        Quarantine[(Failure quarantine)]
+        Malformed[(Malformed messages)]
+    end
+
+    Capacity --> Feedback
+    Capacity --> Audit
+    Capacity --> Jobs
+    Capacity --> Outbox
+
+    Outbox --> Relay[Outbox relay]
+    Relay --> Recovery[Expired lease recovery]
+    Recovery --> Jobs
+    Recovery --> Attempts
+    Recovery --> Outbox
+
+    Relay --> ProcessingQueue[RabbitMQ processing queue]
+    ProcessingQueue --> Worker[Processing worker]
+
+    Worker --> Jobs
+    Worker --> Attempts
+    Worker --> Receipts
+    Worker --> Outbox
+
+    Relay --> FailureQueue[RabbitMQ failure queue]
+    FailureQueue --> Recorder[Failure recorder]
+
+    Recorder --> Quarantine
+    Recorder --> Malformed
+
+    API --> Jobs
+    API --> Attempts
+    API --> Quarantine
+
+    Web --> Status[Automatic status refresh]
+    Status --> API
+```
+
+### Implemented capabilities
+
+- Versioned processing event envelopes.
+- Transactional feedback capture and audit persistence.
+- PostgreSQL transactional outbox.
+- Persistent RabbitMQ delivery.
+- Publisher confirms and mandatory routing.
+- Durable processing claims and lease validation.
+- Protected processing result writes.
+- Idempotent event consumption.
+- Bounded delayed retries with jitter.
+- Expired-lease recovery.
+- Terminal failure handoff.
+- Malformed message quarantine.
+- Authorized and idempotent replay.
+- Revision-aware processing status.
+- Processing history and failed attempt inspection.
+- Automatic processing status refresh.
+- Exact-duplicate candidate detection.
+- Repeatable existing feedback backfill.
+- Graceful worker shutdown.
+- Workspace admission limits.
+- RabbitMQ queue overflow protection through configurable policies.
+
+### Processing delivery guarantees
+
+The system uses at-least-once message delivery.
+
+Duplicate publication and redelivery are expected during recovery.
+
+Processing receipts, transactional state changes, revision validation,
+lease ownership and database constraints protect committed application
+effects from duplicate execution.
+
+The implementation does not claim exactly-once message delivery.
+
+### Operational timing
+
+| Parameter                       | Configuration              |
+| ------------------------------- | -------------------------- |
+| Worker concurrency              | 1 delivery per process     |
+| Relay publication concurrency   | 1 publication per process  |
+| Failure recorder concurrency    | 1 delivery per process     |
+| Processing lease                | 30 seconds                 |
+| Processing lease renewal        | None                       |
+| Publication lease               | 30 seconds                 |
+| Idle polling interval           | 1 second                   |
+| Publisher confirmation timeout  | 10 seconds                 |
+| Database connection timeout     | 5 seconds                  |
+| Database statement timeout      | 10 seconds                 |
+| Maximum processing attempts     | 5                          |
+| Retry base delays               | 5s, 30s, 120s, 600s        |
+| Retry jitter                    | Up to 20% additional delay |
+| Maximum reconnect backoff       | 30 seconds                 |
+| Browser status polling interval | 5 seconds                  |
+| Default workspace admission     | 10,000 outstanding jobs    |
+| Queue policy target             | 10,000 ready messages      |
+| Default backfill batch          | 50 feedback records        |
+| Maximum backfill batch          | 500 feedback records       |
+
+### Reliability verification tooling
+
+The isolated reliability environment uses:
+
+- `compose.processing-test.yaml`
+- `apps/api/scripts/testing/processing-test-hook.mjs`
+- `apps/api/scripts/testing/verify-processing-reliability.mjs`
+- `apps/api/scripts/testing/seed-reliability-editor.mjs`
+- `scripts/configure-processing-queue-capacity.sh`
+
+The production worker remains free of test-specific failure injection
+branches.
+
+### Remaining operational boundaries
+
+- Single-host infrastructure does not provide host-level availability.
+- Permanent storage loss requires independent backup and recovery.
+- Processing operations must fit within the current lease duration.
+- Long-running processors may require lease renewal.
+- Historical data retention requires a separate operational policy.
+- Capacity defaults require production workload validation.
+- Deployment environments must install the required broker policies.
+- Sustained throughput and multi-host recovery require separate tests.
+
+### Next milestone
+
+Epic 4.1 introduces authenticated Server-Sent Events for low-latency
+processing status notifications.
+
+The existing processing status API remains authoritative.
+
+Polling remains available as a fallback and recovery mechanism.
