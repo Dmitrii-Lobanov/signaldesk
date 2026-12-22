@@ -3159,3 +3159,70 @@ parallelism enabled.
 The listener implementation and database notification
 integration are verified independently of the forthcoming
 authenticated SSE endpoint.
+
+## Epic 4.1 — Authenticated processing event stream
+
+The NestJS API exposes a workspace-scoped Server-Sent Events
+endpoint.
+
+GET /workspaces/:workspaceId/processing/events
+
+The endpoint requires a valid Better Auth session and active
+workspace membership.
+
+Both viewers and editors may subscribe.
+
+### Event contract
+
+| Event                 | Purpose                                        |
+| --------------------- | ---------------------------------------------- |
+| processing.reconcile  | Retrieve authoritative processing state        |
+| processing.changed    | Retrieve state for the identified feedback     |
+| SSE heartbeat comment | Maintain idle connection and revalidate access |
+
+The initial stream event requests reconciliation.
+
+Processing change events contain the notification schema
+version and feedback identifier.
+
+Feedback content, processing results, credentials and internal
+error details are excluded.
+
+### Authorization lifecycle
+
+Authorization is checked before streaming begins, before
+application event delivery and during idle heartbeat processing.
+
+Revoked membership, expired sessions, deleted sessions and
+authorization failures terminate the stream.
+
+### Initial resource limits
+
+| Setting                                     |      Value |
+| ------------------------------------------- | ---------: |
+| Heartbeat interval                          | 15 seconds |
+| Per-user connection limit per API instance  |          5 |
+| Total connections per API instance          |        500 |
+| Authorization database pool maximum         |          5 |
+| Authorization query timeout                 |  5 seconds |
+| Pending feedback identifiers per connection |        100 |
+
+Repeated pending feedback identifiers are coalesced.
+
+Overflow requests authoritative reconciliation.
+
+Slow consumers that exhaust the writable response buffer are
+disconnected.
+
+### Operational limitations
+
+Connection limits and notification distribution are local to
+each API process.
+
+The endpoint performs database authorization queries during
+streaming. High-concurrency behavior requires workload testing.
+
+PostgreSQL notifications remain transient.
+
+Browser reconnection, polling fallback and periodic
+reconciliation are required for missed-update recovery.
