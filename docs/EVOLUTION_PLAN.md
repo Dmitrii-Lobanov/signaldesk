@@ -256,9 +256,9 @@ fallback during streaming failures.
 
 ### Implementation
 
-- [ ] Record the architectural decision for SSE and notification delivery.
-- [ ] Measure baseline polling request volume and update latency.
-- [ ] Implement PostgreSQL LISTEN/NOTIFY for committed state changes.
+- [x] Record the architectural decision for SSE and notification delivery.
+- [x] Measure baseline polling request volume and update latency.
+- [x] Implement PostgreSQL LISTEN/NOTIFY for committed state changes.
 - [ ] Implement a dedicated NestJS PostgreSQL notification listener.
 - [ ] Expose an authenticated, workspace-scoped SSE endpoint.
 - [ ] Enforce workspace authorization and session expiration.

@@ -2981,3 +2981,75 @@ processing status notifications.
 The existing processing status API remains authoritative.
 
 Polling remains available as a fallback and recovery mechanism.
+
+## Epic 4.1 — PostgreSQL processing notifications
+
+Migration `1792500000000-FeedbackProcessingNotifications`
+introduces transaction-aware PostgreSQL processing notifications.
+
+### Notification sources
+
+| Source                         | Operation                 |
+| ------------------------------ | ------------------------- |
+| feedback_processing_jobs       | INSERT                    |
+| feedback_processing_jobs       | Changed status or attempt |
+| feedback_processing_quarantine | INSERT                    |
+
+The quarantine trigger covers the separate failure-recorder
+transaction that makes terminal failures available for replay.
+
+### Notification contract
+
+Channel: `signaldesk_processing_v1`.
+
+```json
+{
+  "schemaVersion": 1,
+  "workspaceId": "11111111-1111-4111-8111-111111111111",
+  "feedbackId": "22222222-2222-4222-8222-222222222222"
+}
+```
+
+Notifications contain identifiers required for reconciliation.
+
+Feedback content, authentication credentials, processing results
+and internal errors are excluded.
+
+### Transaction behavior
+
+Notification triggers invoke PostgreSQL pg_notify within the
+transaction responsible for the state change.
+
+Committed transactions release notifications to connected
+listeners. Rolled-back transactions discard their notifications.
+
+Repeated updates assigning unchanged status and attempt values
+do not emit processing notifications.
+
+### Reliability boundary
+
+Notifications are transient and may be missed during connection
+interruptions.
+
+The existing processing status API remains authoritative.
+
+The browser must reconcile state after connection, reconnection
+and recovery from streaming interruption.
+
+Notification delivery does not replace the transactional outbox,
+RabbitMQ, processing receipts, retry scheduling or quarantine.
+
+PostgreSQL notification queue exhaustion can affect notifying
+transactions at commit. Notification queue usage and listener
+transaction duration require operational monitoring.
+
+### Automated verification
+
+The processing notification integration suite verifies:
+
+- Initial job creation notifications.
+- Committed processing transitions.
+- Transaction rollback.
+- Suppression of unchanged updates.
+- Processing attempt changes.
+- Terminal failure quarantine availability.
