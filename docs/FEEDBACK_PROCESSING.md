@@ -3053,3 +3053,79 @@ The processing notification integration suite verifies:
 - Suppression of unchanged updates.
 - Processing attempt changes.
 - Terminal failure quarantine availability.
+
+### PostgreSQL notification verification evidence
+
+Verification date: 2026-12-22.
+
+Implementation commit: `a3ce774`.
+
+The PostgreSQL notification integration suite passed all six
+automated scenarios using independent writer and listener
+connections against the operations test database.
+
+| Scenario                                        | Result |
+| ----------------------------------------------- | ------ |
+| Initial job creation and exact payload contract | PASS   |
+| Committed status transition                     | PASS   |
+| Transaction rollback suppression                | PASS   |
+| Unchanged status and attempt suppression        | PASS   |
+| Processing attempt change                       | PASS   |
+| Terminal failure quarantine availability        | PASS   |
+
+The integration tests use a separate notification barrier to
+verify the absence of notifications following rollback and
+unchanged updates.
+
+Test fixtures explicitly delete feedback before deleting their
+workspace, respecting the existing workspace foreign-key
+restriction.
+
+The database notification layer is verified independently of
+the NestJS listener and browser streaming implementation.
+
+### Epic 4.1 — Polling performance baseline
+
+Verification date: 2026-12-22.
+
+Instrumentation commit: `6cce136`.
+
+Playwright run ID:
+`a9ef6618-6f7e-4c01-8bde-9475bbff13ee`.
+
+The authenticated browser journey passed using the existing
+five-second processing polling implementation.
+
+| Metric                                    | Observed value |
+| ----------------------------------------- | -------------: |
+| Sampled requests                          |              6 |
+| Measured intervals                        |              5 |
+| Observation duration                      |      25,128 ms |
+| Average polling interval                  |       5,026 ms |
+| Minimum polling interval                  |       5,012 ms |
+| Maximum polling interval                  |       5,053 ms |
+| Estimated requests per active minute      |          11.94 |
+| Completion-to-visible latency             |       4,864 ms |
+| Hidden-document requests over 6.5 seconds |              0 |
+| Terminal-state requests over 6.5 seconds  |              0 |
+
+The completion measurement started after the simulated worker
+database update was acknowledged and ended when Playwright
+observed the completed processing status.
+
+The transition was deliberately scheduled shortly after a
+processing status request. This represents a controlled
+near-full polling interval.
+
+The observation does not establish average or percentile
+latency across randomly timed processing transitions.
+
+The request measurement covers browser Server Action requests
+during the controlled processing-status observation period.
+
+The existing browser journey also verified unsaved draft
+preservation, hidden-document polling suspension and
+terminal-state polling termination.
+
+These measurements establish the comparison baseline for
+Server-Sent Events.

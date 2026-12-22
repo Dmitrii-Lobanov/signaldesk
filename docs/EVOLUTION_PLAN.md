@@ -1,7 +1,7 @@
 # SignalDesk evolution plan
 
 Status: Epics 1–4 complete.
-Epic 4.1 — Introduce real-time processing updates — is next.
+Epic 4.1 — Introduce real-time processing updates — in progress.
 Subsequent epics remain planned.
 Created: 2026-10-28.
 
