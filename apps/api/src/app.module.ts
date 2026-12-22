@@ -8,6 +8,7 @@ import { AuthModule } from '@thallesp/nestjs-better-auth';
 import { WorkspaceMembership } from './workspaces/workspace-membership.entity.js';
 import { auth } from './auth/auth.js';
 import { HealthController } from './operations/health.controller.js';
+import { ProcessingNotificationsModule } from './processing/processing-notifications.module.js';
 
 @Module({
   imports: [
@@ -38,6 +39,7 @@ import { HealthController } from './operations/health.controller.js';
         },
       },
     }),
+    ProcessingNotificationsModule,
     FeedbackModule,
   ],
   controllers: [AppController, HealthController],
