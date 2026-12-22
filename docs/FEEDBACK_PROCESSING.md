@@ -3129,3 +3129,33 @@ terminal-state polling termination.
 
 These measurements establish the comparison baseline for
 Server-Sent Events.
+
+### Notification test isolation and regression verification
+
+Verification date: 2026-12-22.
+
+The PostgreSQL notification integration tests identify their
+writer connection through pg_backend_pid().
+
+Incoming notifications are filtered by PostgreSQL backend
+process ID before payload parsing.
+
+This isolates database trigger verification from malformed
+notifications deliberately published by concurrent listener
+integration tests on the shared notification channel.
+
+The production listener continues to accept notifications
+from all database writers.
+
+| Verification                               | Result     | Duration |
+| ------------------------------------------ | ---------- | -------: |
+| Concurrent notification integration suites | 12/12 PASS |   3.56 s |
+| Complete API integration regression        | 62/62 PASS |   6.16 s |
+| API integration test files                 | 10/10 PASS |          |
+
+The notification suites passed with Vitest's default file
+parallelism enabled.
+
+The listener implementation and database notification
+integration are verified independently of the forthcoming
+authenticated SSE endpoint.

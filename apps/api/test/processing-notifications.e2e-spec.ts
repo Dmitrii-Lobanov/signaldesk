@@ -13,6 +13,7 @@ type ProcessingNotification = {
 
 describe('Processing notifications (e2e)', () => {
   let writer: Client;
+  let writerProcessId: number;
   let listener: Client;
 
   let workspaceId: string;
@@ -28,7 +29,11 @@ describe('Processing notifications (e2e)', () => {
   }
 
   function receiveNotification(message: Notification) {
-    if (message.channel !== channel || !message.payload) {
+    if (
+      message.channel !== channel ||
+      message.processId !== writerProcessId ||
+      !message.payload
+    ) {
       return;
     }
 
@@ -136,6 +141,13 @@ describe('Processing notifications (e2e)', () => {
     });
 
     await writer.connect();
+
+    const writerIdentity = await writer.query<{ pid: number }>(
+      'SELECT pg_backend_pid() AS pid',
+    );
+
+    writerProcessId = writerIdentity.rows[0].pid;
+
     await listener.connect();
 
     listener.on('notification', receiveNotification);
