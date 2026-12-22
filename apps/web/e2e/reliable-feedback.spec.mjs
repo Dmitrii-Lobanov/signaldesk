@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { betterAuth } from "better-auth";
 import pg from "pg";
 import { expect, test } from "@playwright/test";
 
 const { Pool } = pg;
+
+const measurePollingBaseline = process.env.PROCESSING_POLLING_BASELINE === "1";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl || new URL(databaseUrl).pathname !== "/signaldesk_test") {
@@ -139,7 +142,7 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   context,
   browser,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(measurePollingBaseline ? 180_000 : 120_000);
 
   await page.goto("/sign-in");
   await page.getByRole("textbox", { name: "Email" }).fill(editorEmail);
@@ -499,15 +502,25 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   const detailPath = new URL(page.url()).pathname;
 
-  function countStatusRequests(request) {
+  const statusRequestTimes = [];
+
+  function isProcessingStatusRequest(request) {
     const url = new URL(request.url());
 
-    if (
+    return (
       request.method() === "POST" &&
       url.pathname === detailPath &&
-      request.headers()["next-action"]
-    ) {
-      automaticStatusRequests += 1;
+      Boolean(request.headers()["next-action"])
+    );
+  }
+
+  function countStatusRequests(request) {
+    if (!isProcessingStatusRequest(request)) return;
+
+    automaticStatusRequests += 1;
+
+    if (measurePollingBaseline) {
+      statusRequestTimes.push(performance.now());
     }
   }
 
@@ -521,6 +534,47 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     .toBeGreaterThan(0);
 
   await expect(processingEditor).toHaveValue(processingDraft);
+
+  if (measurePollingBaseline) {
+    await expect
+      .poll(() => statusRequestTimes.length, {
+        timeout: 45_000,
+        intervals: [250, 500, 1000],
+      })
+      .toBeGreaterThanOrEqual(6);
+
+    const samples = statusRequestTimes.slice(0, 6);
+
+    const intervals = samples
+      .slice(1)
+      .map((time, index) => time - samples[index]);
+
+    const observationMs = samples.at(-1) - samples[0];
+
+    const averageIntervalMs =
+      intervals.reduce((total, value) => total + value, 0) / intervals.length;
+
+    const requestsPerMinute = (intervals.length * 60_000) / observationMs;
+
+    console.log(
+      "[polling-baseline] active " +
+        JSON.stringify({
+          runId,
+          sampledRequests: samples.length,
+          measuredIntervals: intervals.length,
+          observationMs: Math.round(observationMs),
+          intervalsMs: intervals.map((value) => Math.round(value)),
+          averageIntervalMs: Math.round(averageIntervalMs),
+          minimumIntervalMs: Math.round(Math.min(...intervals)),
+          maximumIntervalMs: Math.round(Math.max(...intervals)),
+          estimatedRequestsPerMinute: Math.round(requestsPerMinute * 100) / 100,
+        }),
+    );
+
+    expect(averageIntervalMs).toBeGreaterThanOrEqual(4500);
+
+    await expect(processingEditor).toHaveValue(processingDraft);
+  }
 
   // Allow the observed server action to finish.
   await page.waitForLoadState("domcontentloaded");
@@ -542,7 +596,27 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   expect(automaticStatusRequests).toBe(requestsBeforeHidden);
 
+  if (measurePollingBaseline) {
+    console.log(
+      "[polling-baseline] hidden " +
+        JSON.stringify({
+          runId,
+          observationMs: 6500,
+          additionalRequests: automaticStatusRequests - requestsBeforeHidden,
+        }),
+    );
+  }
+
   await expect(processingEditor).toHaveValue(processingDraft);
+
+  const visibilityStatusResponse = measurePollingBaseline
+    ? page.waitForResponse(
+        (response) =>
+          isProcessingStatusRequest(response.request()) &&
+          response.status() === 200,
+        { timeout: 12_000 },
+      )
+    : null;
 
   // Restore normal document visibility.
   await page.evaluate(() => {
@@ -560,6 +634,15 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   await expect(processingEditor).toHaveValue(processingDraft);
 
+  if (visibilityStatusResponse) {
+    const response = await visibilityStatusResponse;
+
+    await response.finished();
+
+    // Allow the pending response to reach the React component.
+    await page.waitForTimeout(250);
+  }
+
   // Simulate the worker completing the replay.
   await pool.query(
     `UPDATE feedback_processing_jobs
@@ -576,10 +659,31 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     ],
   );
 
+  const completionObservedAt = performance.now();
+
+  const requestsAtCompletion = automaticStatusRequests;
+
   // The panel should refresh without a manual button click.
   await expect(
     processingPanel.getByText("Completed", { exact: true }),
   ).toBeVisible({ timeout: 15000 });
+
+  if (measurePollingBaseline) {
+    const completionToVisibleMs = performance.now() - completionObservedAt;
+
+    console.log(
+      "[polling-baseline] completion " +
+        JSON.stringify({
+          runId,
+          completionToVisibleMs: Math.round(completionToVisibleMs),
+          additionalRequests: automaticStatusRequests - requestsAtCompletion,
+          measurement:
+            "Database update acknowledgement to Playwright visible assertion",
+        }),
+    );
+
+    expect(completionToVisibleMs).toBeLessThan(15_000);
+  }
 
   const latestJob = processingHistory.locator("ol > li").first();
 
@@ -611,6 +715,17 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   await page.waitForTimeout(6500);
 
   expect(automaticStatusRequests).toBe(requestsAfterCompletion);
+
+  if (measurePollingBaseline) {
+    console.log(
+      "[polling-baseline] terminal " +
+        JSON.stringify({
+          runId,
+          observationMs: 6500,
+          additionalRequests: automaticStatusRequests - requestsAfterCompletion,
+        }),
+    );
+  }
 
   await expect(processingEditor).toHaveValue(processingDraft);
 
