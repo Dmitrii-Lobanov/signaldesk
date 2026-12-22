@@ -1,6 +1,8 @@
 # SignalDesk evolution plan
 
-Status: Epics 1–2 verified; Epic 3 in progress. Later epics remain planned.
+Status: Epics 1–3 complete. Epic 4 implementation complete,
+with final acceptance verification in progress.
+Epic 4.1 and subsequent epics remain planned.
 Created: 2026-10-28.
 
 ## Goal
@@ -116,7 +118,17 @@ HTTPS, rolled back, and restored using documented procedures.
 
 ## Epic 4 — Build durable event processing
 
-**Status: implementation complete.**
+**Status: implementation complete. Final acceptance verification
+in progress.**
+
+The processing acceptance matrix currently records 15 of 19
+Epic 4 scenarios as passed.
+
+The remaining scenarios are atomic capture, worker outage, broker
+outage and invalid message handling.
+
+See [Processing acceptance](operations/PROCESSING_ACCEPTANCE.md)
+for scenario definitions, verification procedures and evidence.
 
 The durable background processing workflow is implemented and
 available through the feedback application.

@@ -626,15 +626,47 @@ try {
     'Reliability environment contains unpublished events',
   );
 
-  await verifyA11();
-  await verifyA18();
-  await verifyGracefulShutdown();
+  if (process.argv.includes('--final-acceptance')) {
+    const { verifyFinalAcceptance } =
+      await import('./verify-final-acceptance.mjs');
 
-  await verifyIdleShutdown(relayScript, 'relay');
+    await verifyFinalAcceptance({
+      pool,
+      rabbitUrl,
+      processingQueue,
+      failureQueue,
+      workerScript,
+      relayScript,
+      recorderScript,
+      launch,
+      runOnce,
+      waitFor,
+      waitForExit,
+      queueDepth,
+      assertEmptyQueues,
+      inspectJob,
 
-  await verifyIdleShutdown(recorderScript, 'failure-recorder');
+      stopBroker() {
+        brokerStopped = true;
+        compose('stop', '-t', '3', 'rabbitmq');
+      },
 
-  console.log('\nPASS: processing reliability verification');
+      startBroker() {
+        compose('up', '-d', '--wait', 'rabbitmq');
+        brokerStopped = false;
+      },
+    });
+  } else {
+    await verifyA11();
+    await verifyA18();
+    await verifyGracefulShutdown();
+
+    await verifyIdleShutdown(relayScript, 'relay');
+
+    await verifyIdleShutdown(recorderScript, 'failure-recorder');
+
+    console.log('\nPASS: processing reliability verification');
+  }
 } catch (error) {
   console.error('\nFAIL: processing reliability verification');
   console.error(error);

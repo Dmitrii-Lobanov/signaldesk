@@ -18,7 +18,13 @@ if (
 
 const mode = process.env.PROCESSING_TEST_MODE;
 
-if (!['terminal-failure', 'pause-before-result'].includes(mode)) {
+if (
+  ![
+    'terminal-failure',
+    'pause-before-result',
+    'pause-before-invalid-ack',
+  ].includes(mode)
+) {
   throw new Error('Unsupported processing test mode');
 }
 
@@ -39,6 +45,39 @@ registerHooks({
     }
 
     let source = readFileSync(new URL(url), 'utf8');
+
+    if (mode === 'pause-before-invalid-ack') {
+      const acknowledgement = 'channel.ack(message);';
+
+      source = replaceExactlyOnce(
+        source,
+        acknowledgement,
+        `
+      if (outcome.includes('quarantine')) {
+        console.log('[test] READY_BEFORE_INVALID_ACK');
+
+        await new Promise((resolve) => {
+          process.stdin.resume();
+
+          process.stdin.once('data', () => {
+            process.stdin.pause();
+            resolve();
+          });
+        });
+
+        console.log('[test] CONTINUING_INVALID_ACK');
+      }
+
+      ${acknowledgement}
+    `,
+      );
+
+      return {
+        format: 'module',
+        source,
+        shortCircuit: true,
+      };
+    }
 
     if (mode === 'terminal-failure') {
       const calculation =

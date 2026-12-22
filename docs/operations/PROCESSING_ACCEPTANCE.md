@@ -582,6 +582,53 @@ The dedicated reliability harness requires Docker and the isolated
 RabbitMQ environment. It is executed separately from the standard
 project verification suite.
 
+### Final Epic 4 acceptance batch
+
+The final acceptance batch exercises A01, A03, A04 and A12 using
+the isolated PostgreSQL and RabbitMQ infrastructure.
+
+It uses the compiled NestJS application, authenticated Supertest
+requests, the existing relay and worker processes, and isolated
+test-only worker instrumentation.
+
+Seed the reliability editor:
+
+```bash
+node apps/api/scripts/testing/seed-reliability-editor.mjs
+```
+
+Run the final acceptance batch:
+
+```bash
+node apps/api/scripts/testing/verify-processing-reliability.mjs \
+  --final-acceptance
+```
+
+The batch requires an isolated environment with no independent
+processing processes, pending deliveries or unpublished events.
+
+The verification covers:
+
+- A01 — rejected creation audit, complete transaction rollback
+  and successful capture using the same request key.
+- A03 — 20 captures during worker unavailability, authenticated
+  reads, searches, edits, manual classifications, durable pending
+  work and measured recovery.
+- A04 — 20 captures during RabbitMQ unavailability, durable
+  unpublished delivery intent and automatic recovery.
+- A12 — malformed JSON, unsupported schema version and mismatched
+  workspace/job identity, with committed quarantine verified
+  before acknowledgement.
+
+Recovery verification uses a 120-second timeout. Actual recovery
+durations must be recorded separately.
+
+The test-only acknowledgement checkpoint is loaded through
+`processing-test-hook.mjs`. It does not change the production
+worker implementation.
+
+The batch retains synthetic records for subsequent inspection.
+
 ### Verification record
 
 | Property                   | Value                |
