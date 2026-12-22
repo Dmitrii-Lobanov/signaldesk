@@ -1,8 +1,8 @@
 # Feedback processing acceptance criteria
 
-Status: Epic 4 implementation complete, final evidence review in progress.
+Status: Epic 4 implementation and acceptance verification complete.
 Original specification date: 2026-10-29.
-Verification review: 2026-12-21.
+Verification review: 2026-12-22.
 
 Scope:
 
@@ -50,27 +50,27 @@ evidence for the durable feedback processing milestone.
 
 ### Verification results
 
-| ID  | Scenario                          | Status  | Evidence                                     |
-| --- | --------------------------------- | ------- | -------------------------------------------- |
-| A01 | Atomic capture                    | PARTIAL | Transactional capture and rollback coverage  |
-| A02 | Repeated capture request          | PASS    | Reliable changes API integration tests       |
-| A03 | Worker outage                     | PARTIAL | Pending processing and recovery verification |
-| A04 | Broker outage                     | PARTIAL | Durable outbox and reconnect verification    |
-| A05 | Relay crash after publication     | PASS    | Duplicate publication recovery               |
-| A06 | Worker crash before commit        | PASS    | Durable interrupted-attempt recovery         |
-| A07 | Worker crash after commit         | PASS    | Receipt-based duplicate suppression          |
-| A08 | Database unavailable              | PASS    | Isolated database connectivity interruption  |
-| A09 | Temporary processing failure      | PASS    | Controlled retry and successful recovery     |
-| A10 | Attempts exhausted                | PASS    | Terminal failure and quarantine verification |
-| A11 | Broker unavailable during handoff | PASS    | Isolated reliability verification            |
-| A12 | Invalid message                   | PARTIAL | Malformed message quarantine implementation  |
-| A13 | Stale result and expired lease    | PASS    | Revision and lease fencing verification      |
-| A14 | Concurrent delivery and recovery  | PASS    | Concurrent worker and scheduler verification |
-| A15 | Authorized replay                 | PASS    | Replay integration and manual verification   |
-| A16 | Exact-duplicate candidates        | PASS    | Database, API and browser verification       |
-| A17 | Existing feedback backfill        | PASS    | Idempotency and concurrent edit verification |
-| A18 | Container and broker restart      | PASS    | Persistent queue and outbox recovery         |
-| A19 | Automatic status refresh          | PASS    | Playwright and browser verification          |
+| ID  | Scenario                          | Status | Evidence                                     |
+| --- | --------------------------------- | ------ | -------------------------------------------- |
+| A01 | Atomic capture                    | PASS   | Injected audit failure and complete rollback |
+| A02 | Repeated capture request          | PASS   | Reliable changes API integration tests       |
+| A03 | Worker outage                     | PASS   | 20 records, 40 revisions, 727 ms recovery    |
+| A04 | Broker outage                     | PASS   | 20 durable events, 6,506 ms recovery         |
+| A05 | Relay crash after publication     | PASS   | Duplicate publication recovery               |
+| A06 | Worker crash before commit        | PASS   | Durable interrupted-attempt recovery         |
+| A07 | Worker crash after commit         | PASS   | Receipt-based duplicate suppression          |
+| A08 | Database unavailable              | PASS   | Isolated database connectivity interruption  |
+| A09 | Temporary processing failure      | PASS   | Controlled retry and successful recovery     |
+| A10 | Attempts exhausted                | PASS   | Terminal failure and quarantine verification |
+| A11 | Broker unavailable during handoff | PASS   | Isolated reliability verification            |
+| A12 | Invalid message                   | PASS   | Pre-ACK quarantine and tenant isolation      |
+| A13 | Stale result and expired lease    | PASS   | Revision and lease fencing verification      |
+| A14 | Concurrent delivery and recovery  | PASS   | Concurrent worker and scheduler verification |
+| A15 | Authorized replay                 | PASS   | Replay integration and manual verification   |
+| A16 | Exact-duplicate candidates        | PASS   | Database, API and browser verification       |
+| A17 | Existing feedback backfill        | PASS   | Idempotency and concurrent edit verification |
+| A18 | Container and broker restart      | PASS   | Persistent queue and outbox recovery         |
+| A19 | Automatic status refresh          | PASS   | Playwright and browser verification          |
 
 ### Additional reliability verification
 
@@ -84,7 +84,144 @@ evidence for the durable feedback processing milestone.
 | Processing queue overflow       | PASS   |
 | Rejected publication recovery   | PASS   |
 
-### Evidence requiring completion
+### Final Epic 4 acceptance evidence
+
+All 19 Epic 4 acceptance scenarios passed.
+
+Final consolidated acceptance batch executed on 2026-12-22
+using the isolated processing reliability environment.
+
+Run ID: `a35bbc3d-0bb5-471c-9064-910ac3f950c5`.
+
+#### A01 — Atomic capture
+
+**PASS**
+
+A temporary PostgreSQL constraint rejected the creation audit
+for a specific synthetic feedback request.
+
+The API returned HTTP 500.
+
+Independent database assertions verified that the failed
+transaction committed no additional feedback, audit events,
+processing jobs or outbox events.
+
+After removing the constraint, retrying the same request key
+committed exactly one feedback record, one creation audit,
+one processing job and one initial outbox event.
+
+#### A03 — Worker outage
+
+**PASS**
+
+The processing worker remained stopped while the API and
+outbox relay continued operating.
+
+The verification captured 20 feedback records through the
+authenticated API.
+
+All 20 records remained readable, searchable, editable and
+manually classifiable during the outage.
+
+Each content edit created a subsequent content revision.
+All 40 processing jobs remained pending before worker startup.
+
+After starting the worker:
+
+- 20 current revisions completed.
+- 20 previous revisions were superseded.
+- 40 processing receipts were committed.
+- No processing jobs produced duplicate committed receipts.
+- All current processing statuses were confirmed through the API.
+
+Measured recovery duration: **727 ms**.
+
+The measurement includes worker startup, processing completion
+and authenticated status verification.
+
+#### A04 — Broker outage
+
+**PASS**
+
+RabbitMQ was stopped while PostgreSQL, the API, the relay and
+the worker remained available.
+
+Both background processes entered reconnect mode.
+
+The API accepted 20 feedback records during broker unavailability.
+
+Each accepted record retained one durable unpublished outbox
+event. No event was falsely marked published.
+
+After RabbitMQ restoration:
+
+- The relay and worker reconnected automatically.
+- All 20 events were published.
+- All 20 current revisions completed.
+- Exactly 20 processing receipts were committed.
+- No unpublished events remained.
+
+Measured recovery duration: **6,506 ms**.
+
+The measurement includes RabbitMQ container restoration, health
+checks, background process reconnection, publication, processing
+and authenticated status verification.
+
+#### A12 — Invalid message
+
+**PASS**
+
+The worker received three invalid deliveries:
+
+- Malformed JSON producing `INVALID_JSON`.
+- Unsupported schema version producing `UNSUPPORTED_SCHEMA`.
+- Mismatched workspace and persisted job identity producing
+  `INVALID_EVENT`.
+
+Test-only instrumentation confirmed rejection at the persisted
+job identity validation checkpoint.
+
+For each delivery, an independent PostgreSQL connection verified
+durable quarantine and transactional failure delivery intent
+before the worker acknowledged the RabbitMQ message.
+
+Feedback, processing jobs, audit counts and processing receipts
+remained unchanged during invalid delivery handling.
+
+All three malformed-message failure events were subsequently
+published and recorded by the failure recorder.
+
+A healthy processing event completed successfully afterward.
+
+#### Final consistency checks
+
+| Check                                | Observed result |
+| ------------------------------------ | --------------: |
+| Completed processing jobs            |              41 |
+| Superseded processing jobs           |              20 |
+| Processing receipts                  |              61 |
+| Invalid messages quarantined         |               3 |
+| Malformed failures recorded          |               3 |
+| Unpublished outbox events            |               0 |
+| Ready processing deliveries          |               0 |
+| Unacknowledged processing deliveries |               0 |
+| Ready failure deliveries             |               0 |
+| Unacknowledged failure deliveries    |               0 |
+
+#### Verification limitations
+
+Recovery durations are individual observations from the isolated
+local Docker Compose environment.
+
+They establish functional recovery under the tested conditions.
+Production latency objectives, sustained throughput, percentile
+latencies and multi-host availability require separate measurement.
+
+The authenticated API rate limit remained enabled throughout
+verification. The acceptance harness respected HTTP 429 responses
+using bounded retries and the server-provided Retry-After header.
+
+Rate-limit waits occurred before the measured recovery intervals.
 
 #### A01 — Atomic capture
 
@@ -636,11 +773,11 @@ The batch retains synthetic records for subsequent inspection.
 | Implementation commit      | `77c72c4`            |
 | Reliability tooling commit | `8bd934f`            |
 | Verification platform      | Local Docker Compose |
-| Node.js version            | `<record-version>`   |
-| PostgreSQL version         | `<record-version>`   |
-| PostgreSQL image ID        | `<record-image-id>`  |
-| RabbitMQ version           | `<record-version>`   |
-| RabbitMQ image ID          | `<record-image-id>`  |
+| Node.js version            | `v24.17.0`           |
+| PostgreSQL version         | `18.6`               |
+| PostgreSQL image ID        | `77f585114c32`       |
+| RabbitMQ version           | `4.4.1`              |
+| RabbitMQ image ID          | `73dca939cbad`       |
 | Project verification       | PASS                 |
 | Reliability verification   | PASS                 |
 

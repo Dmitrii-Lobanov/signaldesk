@@ -47,6 +47,23 @@ registerHooks({
     let source = readFileSync(new URL(url), 'utf8');
 
     if (mode === 'pause-before-invalid-ack') {
+      const invalidJob = [
+        'if (!job) {',
+        "    throw new InvalidProcessingMessage('INVALID_EVENT');",
+        '  }',
+      ].join('\n');
+
+      source = replaceExactlyOnce(
+        source,
+        invalidJob,
+        `
+    if (!job) {
+      console.log('[test] REJECTED_JOB_IDENTITY');
+      throw new InvalidProcessingMessage('INVALID_EVENT');
+    }
+  `,
+      );
+
       const acknowledgement = 'channel.ack(message);';
 
       source = replaceExactlyOnce(

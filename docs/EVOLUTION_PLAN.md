@@ -1,8 +1,8 @@
 # SignalDesk evolution plan
 
-Status: Epics 1–3 complete. Epic 4 implementation complete,
-with final acceptance verification in progress.
-Epic 4.1 and subsequent epics remain planned.
+Status: Epics 1–4 complete.
+Epic 4.1 — Introduce real-time processing updates — is next.
+Subsequent epics remain planned.
 Created: 2026-10-28.
 
 ## Goal
@@ -118,17 +118,34 @@ HTTPS, rolled back, and restored using documented procedures.
 
 ## Epic 4 — Build durable event processing
 
-**Status: implementation complete. Final acceptance verification
-in progress.**
+**Status: implementation and acceptance verification complete.**
 
-The processing acceptance matrix currently records 15 of 19
-Epic 4 scenarios as passed.
+All 19 durable event-processing acceptance scenarios passed.
 
-The remaining scenarios are atomic capture, worker outage, broker
-outage and invalid message handling.
+Final consolidated acceptance verification completed on
+2026-12-22 using the isolated Docker Compose reliability
+environment.
+
+Verified recovery observations:
+
+- Worker outage: 20 feedback records and 40 processing jobs
+  recovered in 727 ms.
+- Broker outage: 20 durable unpublished events recovered
+  in 6,506 ms.
+- Invalid processing messages were durably quarantined before
+  acknowledgement without modifying tenant feedback.
+- Injected creation audit failure produced complete transaction
+  rollback.
+
+The final acceptance batch committed 61 processing receipts
+across 41 completed and 20 superseded jobs.
+
+No unpublished events or outstanding RabbitMQ deliveries
+remained after verification.
 
 See [Processing acceptance](operations/PROCESSING_ACCEPTANCE.md)
-for scenario definitions, verification procedures and evidence.
+for scenario definitions, measured results, reproduction
+instructions and operational limitations.
 
 The durable background processing workflow is implemented and
 available through the feedback application.

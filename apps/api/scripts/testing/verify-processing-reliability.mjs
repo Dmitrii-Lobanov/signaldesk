@@ -609,15 +609,11 @@ try {
     [workspaceId, 'Processing reliability test'],
   );
 
-  // Declare the worker and failure queues.
-  await runOnce(relayScript);
-
-  await assertEmptyQueues();
-
+  // Check durable backlog before allowing the relay to publish.
   const pending = await pool.query(
     `SELECT COUNT(*)::integer AS count
-     FROM processing_outbox
-     WHERE published_at IS NULL`,
+   FROM processing_outbox
+   WHERE published_at IS NULL`,
   );
 
   assert.equal(
@@ -625,6 +621,24 @@ try {
     0,
     'Reliability environment contains unpublished events',
   );
+
+  const expiredLeases = await pool.query(
+    `SELECT COUNT(*)::integer AS count
+   FROM feedback_processing_jobs
+   WHERE status = 'processing'
+     AND lease_expires_at <= clock_timestamp()`,
+  );
+
+  assert.equal(
+    expiredLeases.rows[0].count,
+    0,
+    'Reliability environment contains expired processing leases',
+  );
+
+  // Declare the worker and failure queues.
+  await runOnce(relayScript);
+
+  await assertEmptyQueues();
 
   if (process.argv.includes('--final-acceptance')) {
     const { verifyFinalAcceptance } =

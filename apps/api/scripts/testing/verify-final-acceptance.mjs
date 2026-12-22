@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -73,36 +74,80 @@ export async function verifyFinalAcceptance(context) {
 
   let cookie;
 
-  async function get(path) {
-    const response = await request(app.getHttpServer())
-      .get(path)
-      .set('Cookie', cookie)
-      .expect(200);
+  async function sendWithRateLimitRetry(send, expectedStatus) {
+    const maxRetries = 3;
 
-    return response.body;
+    for (let retry = 0; retry <= maxRetries; retry++) {
+      const response = await send();
+
+      if (response.status !== 429) {
+        assert.equal(
+          response.status,
+          expectedStatus,
+          `Expected HTTP ${expectedStatus}, received ${response.status}: ` +
+            JSON.stringify(response.body),
+        );
+
+        return response.body;
+      }
+
+      assert.ok(
+        retry < maxRetries,
+        'Feedback API rate-limit retry budget exhausted',
+      );
+
+      const retryAfter = Number(response.headers['retry-after']);
+
+      assert.ok(
+        Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 60,
+        `Unexpected Retry-After header: ${response.headers['retry-after']}`,
+      );
+
+      const delay = retryAfter * 1000 + 250;
+
+      console.log(
+        `[test] Feedback API rate limit reached. ` +
+          `Waiting ${delay} ms before retry ${retry + 1}/${maxRetries}.`,
+      );
+
+      await sleep(delay);
+    }
+
+    throw new Error('Unexpected rate-limit retry state');
+  }
+
+  async function get(path) {
+    return sendWithRateLimitRetry(
+      () => request(app.getHttpServer()).get(path).set('Cookie', cookie),
+      200,
+    );
   }
 
   async function patch(path, body) {
-    const response = await request(app.getHttpServer())
-      .patch(path)
-      .set('Cookie', cookie)
-      .send(body)
-      .expect(200);
-
-    return response.body;
+    return sendWithRateLimitRetry(
+      () =>
+        request(app.getHttpServer())
+          .patch(path)
+          .set('Cookie', cookie)
+          .send(body),
+      200,
+    );
   }
 
   async function capture(content, requestKey = randomUUID()) {
-    const response = await request(app.getHttpServer())
-      .post(base)
-      .set('Cookie', cookie)
-      .send({ content, requestKey })
-      .expect(201);
+    const feedback = await sendWithRateLimitRetry(
+      () =>
+        request(app.getHttpServer())
+          .post(base)
+          .set('Cookie', cookie)
+          .send({ content, requestKey }),
+      201,
+    );
 
-    assert.ok(response.body.id);
-    assert.equal(response.body.content, content);
+    assert.ok(feedback.id);
+    assert.equal(feedback.content, content);
 
-    return response.body;
+    return feedback;
   }
 
   async function jobsFor(ids) {
@@ -487,12 +532,20 @@ export async function verifyFinalAcceptance(context) {
 
         failures.push(row.failure_id);
 
-        worker.child.stdin.write('continue\n');
+        worker.child.stdin.end('continue\n');
 
         const result = await waitForExit(worker);
 
         assert.equal(result.code, 0, result.output);
         assert.match(result.output, /Acknowledged invalid message/);
+
+        if (testCase.code === 'INVALID_EVENT') {
+          assert.match(
+            result.output,
+            /\[test\] REJECTED_JOB_IDENTITY/,
+            'Expected rejection at the persisted job identity check',
+          );
+        }
 
         assert.equal(await queueDepth(processingQueue), 0);
 
