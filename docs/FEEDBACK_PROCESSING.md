@@ -3226,3 +3226,29 @@ PostgreSQL notifications remain transient.
 
 Browser reconnection, polling fallback and periodic
 reconciliation are required for missed-update recovery.
+
+### SSE endpoint verification
+
+Verified on 2026-12-22.
+
+Implementation commit: `d2dbcd3`.
+
+| Verification          | Result                       | Duration |
+| --------------------- | ---------------------------- | -------- |
+| Processing stream E2E | 10/10 passed                 | 3.54s    |
+| API regression suite  | 72/72 passed across 11 files | 8.89s    |
+
+Verified behavior:
+
+- Unauthenticated subscriptions are rejected.
+- Invalid workspace identifiers are rejected.
+- Cross-workspace subscriptions and notification delivery are prevented.
+- Editors and viewers can subscribe.
+- Initial reconciliation is delivered.
+- Membership revocation terminates active delivery.
+- Session expiration terminates active delivery.
+- Per-user connection limits are enforced.
+- Service shutdown closes active streams.
+
+Browser integration, reconnection, polling fallback, reverse-proxy
+streaming and workload measurements remain pending.
