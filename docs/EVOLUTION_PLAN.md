@@ -262,7 +262,7 @@ fallback during streaming failures.
 - [x] Implement a dedicated NestJS PostgreSQL notification listener.
 - [x] Expose an authenticated, workspace-scoped SSE endpoint.
 - [x] Enforce workspace authorization and session expiration.
-- [ ] Implement browser EventSource integration.
+- [x] Implement browser EventSource integration.
 - [ ] Reconcile processing state after connection and reconnection.
 - [ ] Implement automatic polling fallback during streaming failures.
 - [ ] Support connection cleanup and graceful shutdown.

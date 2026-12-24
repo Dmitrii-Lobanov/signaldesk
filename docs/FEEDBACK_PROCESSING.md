@@ -3250,5 +3250,55 @@ Verified behavior:
 - Per-user connection limits are enforced.
 - Service shutdown closes active streams.
 
-Browser integration, reconnection, polling fallback, reverse-proxy
-streaming and workload measurements remain pending.
+Browser integration is verified below. Streaming recovery, reverse-proxy
+behavior and workload measurements remain pending.
+
+### Browser EventSource verification
+
+Verified on 2026-12-23.
+
+The browser subscribes to authenticated processing notifications
+through the same-origin Next.js streaming route.
+
+The PROCESSING_SSE_ENABLED feature flag defaults to false.
+
+#### A19 and A20 measurements
+
+| Metric | A19 polling | A20 SSE |
+| --- | ---: | ---: |
+| Completion-to-visible latency | 5364 ms | 64 ms |
+| Average polling interval | 5022 ms | N/A |
+| Estimated polling requests per minute | 11.95 | N/A |
+| Additional terminal requests over 6.5 seconds | 0 | 0 |
+
+A19 passed in 57.7 seconds.
+A20 passed in 30.3 seconds.
+
+A20 verified the following behavior.
+
+- Authenticated EventSource connection.
+- Initial reconciliation notification.
+- One observed streaming connection.
+- Zero additional status requests during 11 seconds of idle processing.
+- Matching processing.changed notification.
+- One additional status request following completion.
+- Completed processing visible within the two-second target.
+- Processing history refreshed.
+- Unsaved editing draft preserved.
+- No additional terminal polling requests.
+
+The browser test simulates worker completion through a committed
+database update. Latency is measured from database acknowledgement
+to the Playwright visibility assertion.
+
+These measurements represent individual local verification runs.
+Repeated workload measurements remain pending.
+
+#### Remaining verification
+
+- A21 — Streaming interruption and recovery.
+- A22 — Streaming authorization.
+- A23 — Deployment and workload verification.
+
+Investigate the intermittent Next.js destination stream closure
+message observed during browser verification.

@@ -252,7 +252,11 @@ export default async function FeedbackDetail({
           </dl>
         </article>
 
-        <ProcessingPanel processing={processing} />
+        <ProcessingPanel
+          processing={processing}
+          feedbackId={id}
+          streamingEnabled={process.env.PROCESSING_SSE_ENABLED === "true"}
+        />
 
         <ProcessingHistory jobs={processingHistory} />
 

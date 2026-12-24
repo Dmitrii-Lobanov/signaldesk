@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, useTransition } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useTransition,
+} from "react";
 import { useRouter } from "next/navigation";
 import type { ProcessingStatus } from "../../../api/feedback";
 import { fetchProcessingStatus, replayFeedbackProcessing } from "../../actions";
@@ -8,6 +14,8 @@ import styles from "../../page.module.css";
 
 type Props = {
   processing: ProcessingStatus | null;
+  feedbackId: string;
+  streamingEnabled: boolean;
 };
 
 const statusLabels: Record<ProcessingStatus["status"], string> = {
@@ -104,7 +112,41 @@ function shouldPoll(processing: ProcessingStatus | null): boolean {
   );
 }
 
-export function ProcessingPanel({ processing: initialProcessing }: Props) {
+function isRelevantProcessingEvent(
+  event: MessageEvent<string>,
+  feedbackId: string,
+): boolean {
+  try {
+    const payload: unknown = JSON.parse(event.data);
+
+    if (
+      typeof payload !== "object" ||
+      payload === null ||
+      !("schemaVersion" in payload) ||
+      payload.schemaVersion !== 1
+    ) {
+      return false;
+    }
+
+    if (event.type === "processing.reconcile") {
+      return true;
+    }
+
+    return (
+      event.type === "processing.changed" &&
+      "feedbackId" in payload &&
+      payload.feedbackId === feedbackId
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function ProcessingPanel({
+  processing: initialProcessing,
+  feedbackId,
+  streamingEnabled,
+}: Props) {
   const router = useRouter();
 
   const [processing, setProcessing] = useState<ProcessingStatus | null>(
@@ -123,48 +165,83 @@ export function ProcessingPanel({ processing: initialProcessing }: Props) {
     setRefreshFailed(false);
   }
 
-  const feedbackId = processing?.feedbackId;
   const pollingEnabled = shouldPoll(processing);
 
+  const subscriptionEnabled = streamingEnabled || pollingEnabled;
+
+  const [streamConnected, setStreamConnected] = useState(false);
+
+  const needsAutomaticRefresh = useEffectEvent(() => {
+    return shouldPoll(processing);
+  });
+
+  const applyProcessingStatus = useEffectEvent((latest: ProcessingStatus) => {
+    const historyChanged =
+      latest.status !== processing?.status ||
+      latest.attempt !== processing?.attempt ||
+      latest.contentRevision !== processing?.contentRevision ||
+      latest.failureId !== processing?.failureId;
+
+    setProcessing(latest);
+    setRefreshFailed(false);
+
+    if (historyChanged) {
+      router.refresh();
+    }
+  });
+
   useEffect(() => {
-    if (!pollingEnabled || !feedbackId) return;
+    if (!subscriptionEnabled) return;
 
     let disposed = false;
     let inFlight = false;
+    let pending = false;
+    let connected = false;
+
+    let source: EventSource | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    function scheduleNext() {
-      if (disposed || document.hidden) return;
-
+    function clearTimer() {
       clearTimeout(timer);
-      timer = setTimeout(poll, POLLING_INTERVAL_MS);
+      timer = undefined;
     }
 
-    async function poll() {
-      if (disposed || document.hidden || inFlight) return;
+    function schedulePolling() {
+      clearTimer();
+
+      if (
+        disposed ||
+        document.hidden ||
+        connected ||
+        !needsAutomaticRefresh()
+      ) {
+        return;
+      }
+
+      timer = setTimeout(() => {
+        void reconcile();
+      }, POLLING_INTERVAL_MS);
+    }
+
+    async function reconcile() {
+      if (disposed || document.hidden) return;
+
+      if (inFlight) {
+        pending = true;
+        return;
+      }
+
+      clearTimer();
 
       inFlight = true;
 
       try {
-        const latest = await fetchProcessingStatus(feedbackId!);
+        const latest = await fetchProcessingStatus(feedbackId);
 
-        if (disposed) return;
+        if (disposed || document.hidden) return;
 
         if (latest) {
-          const historyChanged =
-            latest.status !== initialProcessing?.status ||
-            latest.attempt !== initialProcessing?.attempt ||
-            latest.contentRevision !== initialProcessing?.contentRevision ||
-            latest.failureId !== initialProcessing?.failureId;
-
-          setProcessing(latest);
-          setRefreshFailed(false);
-
-          if (historyChanged) {
-            router.refresh();
-          }
-
-          if (!shouldPoll(latest)) return;
+          applyProcessingStatus(latest);
         } else {
           setRefreshFailed(true);
         }
@@ -174,30 +251,114 @@ export function ProcessingPanel({ processing: initialProcessing }: Props) {
         }
       } finally {
         inFlight = false;
+
+        if (!disposed && !document.hidden) {
+          if (pending) {
+            pending = false;
+            void reconcile();
+          } else {
+            schedulePolling();
+          }
+        }
+      }
+    }
+
+    function closeStream() {
+      source?.close();
+      source = undefined;
+      connected = false;
+    }
+
+    function openStream() {
+      if (disposed || document.hidden || source) return;
+
+      if (!streamingEnabled || typeof EventSource === "undefined") {
+        schedulePolling();
+        return;
       }
 
-      scheduleNext();
+      try {
+        const stream = new EventSource("/api/processing/events");
+
+        source = stream;
+
+        stream.onopen = () => {
+          if (disposed || source !== stream) return;
+
+          connected = true;
+          setStreamConnected(true);
+
+          clearTimer();
+        };
+
+        const handleEvent = (event: MessageEvent<string>) => {
+          if (disposed || source !== stream) return;
+
+          if (isRelevantProcessingEvent(event, feedbackId)) {
+            void reconcile();
+          }
+        };
+
+        stream.addEventListener("processing.reconcile", handleEvent);
+        stream.addEventListener("processing.changed", handleEvent);
+
+        stream.onerror = () => {
+          if (disposed || source !== stream) return;
+
+          connected = false;
+          setStreamConnected(false);
+
+          if (stream.readyState === EventSource.CLOSED) {
+            closeStream();
+          }
+
+          schedulePolling();
+        };
+
+        // Preserve polling until the stream successfully opens.
+        schedulePolling();
+      } catch {
+        closeStream();
+        setStreamConnected(false);
+        schedulePolling();
+      }
     }
 
     function handleVisibilityChange() {
-      clearTimeout(timer);
+      clearTimer();
 
-      if (!document.hidden && !inFlight) {
-        void poll();
+      if (document.hidden) {
+        pending = false;
+        closeStream();
+        setStreamConnected(false);
+        return;
       }
+
+      if (streamingEnabled) {
+        openStream();
+      }
+
+      void reconcile();
     }
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
-    scheduleNext();
+    if (streamingEnabled) {
+      openStream();
+    } else {
+      schedulePolling();
+    }
 
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      pending = false;
+
+      clearTimer();
+      closeStream();
 
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [feedbackId, pollingEnabled, initialProcessing, router]);
+  }, [feedbackId, streamingEnabled, subscriptionEnabled]);
 
   function refreshStatus() {
     startTransition(() => {
@@ -321,7 +482,9 @@ export function ProcessingPanel({ processing: initialProcessing }: Props) {
 
       {pollingEnabled && !refreshFailed && (
         <p className={styles.processingAutoRefresh}>
-          Status updates automatically every 5 seconds.
+          {streamingEnabled && streamConnected
+            ? "Live processing updates connected."
+            : "Status updates automatically every 5 seconds."}
         </p>
       )}
 

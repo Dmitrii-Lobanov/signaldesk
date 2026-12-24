@@ -8,6 +8,12 @@ const { Pool } = pg;
 
 const measurePollingBaseline = process.env.PROCESSING_POLLING_BASELINE === "1";
 
+const verifyStreaming = process.env.PROCESSING_SSE_ENABLED === "true";
+
+if (verifyStreaming && measurePollingBaseline) {
+  throw new Error("Run the polling baseline and SSE verification separately.");
+}
+
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl || new URL(databaseUrl).pathname !== "/signaldesk_test") {
   throw new Error("Browser test requires signaldesk_test");
@@ -224,6 +230,9 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     stalePage.getByRole("textbox", { name: "Feedback text" }),
   ).toHaveValue(stale);
 
+  // Release the stale editor tab and its SSE subscription.
+  await stalePage.close();
+
   // The browser result is backed by one creation and one edit audit event.
   const events = await pool.query(
     `SELECT action, actor_user_id, "before", "after"
@@ -350,6 +359,65 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
      VALUES ($1, $2, $3)`,
     [failureId, randomUUID(), failedJobId],
   );
+
+  const cdp = verifyStreaming ? await context.newCDPSession(page) : null;
+
+  const streamRequests = new Set();
+  const frames = [];
+
+  let streamResponses = 0;
+  let statusRequests = 0;
+
+  const streamDetailPath = new URL(page.url()).pathname;
+
+  function countStreamStatusRequests(request) {
+    const url = new URL(request.url());
+
+    if (
+      request.method() === "POST" &&
+      url.pathname === streamDetailPath &&
+      Boolean(request.headers()["next-action"])
+    ) {
+      statusRequests += 1;
+    }
+  }
+
+  if (cdp) {
+    await cdp.send("Network.enable");
+
+    cdp.on("Network.responseReceived", (event) => {
+      const url = new URL(event.response.url);
+
+      if (
+        url.pathname === "/api/processing/events" &&
+        event.response.status === 200 &&
+        event.response.mimeType === "text/event-stream"
+      ) {
+        streamRequests.add(event.requestId);
+        streamResponses += 1;
+      }
+    });
+
+    cdp.on("Network.eventSourceMessageReceived", (event) => {
+      if (!streamRequests.has(event.requestId)) return;
+
+      try {
+        frames.push({
+          event: event.eventName,
+          data: JSON.parse(event.data),
+          observedAt: performance.now(),
+        });
+      } catch {
+        frames.push({
+          event: event.eventName,
+          data: null,
+          observedAt: performance.now(),
+        });
+      }
+    });
+
+    page.on("request", countStreamStatusRequests);
+  }
 
   await page.reload();
 
@@ -485,6 +553,204 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   expect(replayAudit.rows).toEqual([{ actor_user_id: editorUserId }]);
 
+  // A20 — verify real-time processing notifications.
+  if (verifyStreaming && cdp) {
+    try {
+      await expect(
+        processingPanel.getByText("Pending", { exact: true }),
+      ).toBeVisible();
+
+      await expect(
+        processingPanel.getByText("Live processing updates connected."),
+      ).toBeVisible({ timeout: 10000 });
+
+      await expect
+        .poll(() => streamResponses, {
+          timeout: 10000,
+        })
+        .toBe(1);
+
+      await expect
+        .poll(
+          () =>
+            frames.some(
+              (frame) =>
+                frame.event === "processing.reconcile" &&
+                frame.data?.schemaVersion === 1,
+            ),
+          { timeout: 10000 },
+        )
+        .toBe(true);
+
+      await expect
+        .poll(() => statusRequests, {
+          timeout: 10000,
+        })
+        .toBeGreaterThan(0);
+
+      console.log(
+        "[A20] authenticated stream established " +
+          JSON.stringify({
+            runId,
+            streamResponses,
+            initialStatusRequests: statusRequests,
+          }),
+      );
+
+      const processingDraft = `A20 unsaved draft ${runId}`;
+
+      const processingEditor = page.getByRole("textbox", {
+        name: "Feedback text",
+      });
+
+      await processingEditor.fill(processingDraft);
+
+      // Allow initial reconciliation to settle.
+      await page.waitForTimeout(1000);
+
+      const requestsBeforeIdle = statusRequests;
+
+      // Observe more than two ordinary polling intervals.
+      await page.waitForTimeout(11000);
+
+      expect(statusRequests).toBe(requestsBeforeIdle);
+
+      expect(streamResponses).toBe(1);
+
+      await expect(processingEditor).toHaveValue(processingDraft);
+
+      console.log(
+        "[A20] active stream idle observation " +
+          JSON.stringify({
+            runId,
+            observationMs: 11000,
+            additionalRequests: statusRequests - requestsBeforeIdle,
+            streamResponses,
+          }),
+      );
+
+      const framesBeforeCompletion = frames.length;
+      const requestsBeforeCompletion = statusRequests;
+
+      // Simulate the worker committing processing completion.
+      const completion = await pool.query(
+        `UPDATE feedback_processing_jobs
+         SET status = 'completed',
+             result = $2::jsonb
+         WHERE id = $1
+           AND status = 'pending'
+         RETURNING id`,
+        [
+          replayJobs.rows[0].id,
+          JSON.stringify({
+            processorVersion: "feedback-normalization-v1",
+            wordCount: 8,
+            characterCount: 42,
+          }),
+        ],
+      );
+
+      const completionObservedAt = performance.now();
+
+      expect(completion.rowCount).toBe(1);
+
+      // Measure completion visibility independently of frame assertions.
+      await expect(
+        processingPanel.getByText("Completed", { exact: true }),
+      ).toBeVisible({ timeout: 5000 });
+
+      const completionToVisibleMs = performance.now() - completionObservedAt;
+
+      const matchingFrame = frames
+        .slice(framesBeforeCompletion)
+        .find(
+          (frame) =>
+            frame.event === "processing.changed" &&
+            frame.data?.schemaVersion === 1 &&
+            frame.data?.feedbackId === createdFeedbackId,
+        );
+
+      expect(matchingFrame).toBeDefined();
+
+      expect(statusRequests).toBeGreaterThan(requestsBeforeCompletion);
+
+      console.log(
+        "[A20] processing completion " +
+          JSON.stringify({
+            runId,
+            feedbackId: createdFeedbackId,
+            event: matchingFrame.event,
+            completionToVisibleMs: Math.round(completionToVisibleMs),
+            additionalStatusRequests: statusRequests - requestsBeforeCompletion,
+            streamResponses,
+            measurement:
+              "Database update acknowledgement to Playwright visible assertion",
+          }),
+      );
+
+      expect(completionToVisibleMs).toBeLessThanOrEqual(2000);
+
+      const latestJob = processingHistory.locator("ol > li").first();
+
+      await expect(latestJob).toContainText("Revision 2 · Replay", {
+        timeout: 10000,
+      });
+
+      await expect(
+        latestJob.getByText("Completed", { exact: true }),
+      ).toBeVisible({ timeout: 10000 });
+
+      await expect(
+        processingHistory.getByText("Failed", { exact: true }),
+      ).toBeVisible();
+
+      await expect(
+        processingPanel.getByText("8", { exact: true }),
+      ).toBeVisible();
+
+      await expect(
+        processingPanel.getByText("42", { exact: true }),
+      ).toBeVisible();
+
+      await expect(processingEditor).toHaveValue(processingDraft);
+
+      await expect(
+        processingPanel.getByRole("button", {
+          name: "Retry processing",
+        }),
+      ).toHaveCount(0);
+
+      const requestsAfterCompletion = statusRequests;
+
+      await page.waitForTimeout(6500);
+
+      expect(statusRequests).toBe(requestsAfterCompletion);
+
+      expect(streamResponses).toBe(1);
+
+      await expect(processingEditor).toHaveValue(processingDraft);
+
+      console.log(
+        "[PASS A20] real-time delivery verified " +
+          JSON.stringify({
+            runId,
+            streamResponses,
+            completionToVisibleMs: Math.round(completionToVisibleMs),
+            terminalAdditionalRequests:
+              statusRequests - requestsAfterCompletion,
+            draftPreserved: true,
+            processingHistoryUpdated: true,
+          }),
+      );
+    } finally {
+      page.off("request", countStreamStatusRequests);
+
+      await cdp.detach();
+    }
+
+    return;
+  }
+
   // A19 — verify automatic polling while processing is active.
   const processingDraft = `A19 unsaved draft ${runId}`;
 
@@ -609,13 +875,12 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
 
   await expect(processingEditor).toHaveValue(processingDraft);
 
-  const visibilityStatusResponse = measurePollingBaseline
-    ? page.waitForResponse(
-        (response) =>
-          isProcessingStatusRequest(response.request()) &&
-          response.status() === 200,
-        { timeout: 12_000 },
-      )
+  // Observe the completed request before restoring visibility.
+  const visibilityRequest = measurePollingBaseline
+    ? page.waitForEvent("requestfinished", {
+        predicate: isProcessingStatusRequest,
+        timeout: 12_000,
+      })
     : null;
 
   // Restore normal document visibility.
@@ -625,6 +890,13 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     document.dispatchEvent(new Event("visibilitychange"));
   });
 
+  if (visibilityRequest) {
+    const request = await visibilityRequest;
+    const response = await request.response();
+
+    expect(response?.status()).toBe(200);
+  }
+
   await expect
     .poll(() => automaticStatusRequests, {
       timeout: 12_000,
@@ -633,15 +905,6 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     .toBeGreaterThan(requestsBeforeHidden);
 
   await expect(processingEditor).toHaveValue(processingDraft);
-
-  if (visibilityStatusResponse) {
-    const response = await visibilityStatusResponse;
-
-    await response.finished();
-
-    // Allow the pending response to reach the React component.
-    await page.waitForTimeout(250);
-  }
 
   // Simulate the worker completing the replay.
   await pool.query(
