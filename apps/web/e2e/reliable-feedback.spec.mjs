@@ -219,6 +219,238 @@ async function signInProcessingUser(page, email) {
   await expect(page).toHaveURL("http://localhost:3100/");
 }
 
+test("4.1.7.2 — browser disconnect releases SSE proxy capacity", async ({
+  page,
+  context,
+}) => {
+  test.skip(
+    !verifyStreaming,
+    "Browser lifecycle verification requires PROCESSING_SSE_ENABLED=true.",
+  );
+
+  test.setTimeout(90000);
+
+  const streamPath = "/api/processing/events";
+
+  console.log("[4.1.7.2] Starting browser lifecycle verification");
+
+  await signInProcessingUser(page, editorEmail);
+
+  // The second tab shares the authenticated browser context.
+  const secondPage = await context.newPage();
+
+  await secondPage.goto("/");
+
+  async function openSubscription(targetPage) {
+    return targetPage.evaluate((path) => {
+      window.__lifecycleStreams ??= [];
+
+      return new Promise((resolve) => {
+        const source = new EventSource(path);
+
+        const observation = {
+          source,
+          events: [],
+        };
+
+        const timeout = setTimeout(() => {
+          source.close();
+          resolve(false);
+        }, 5000);
+
+        source.addEventListener("processing.changed", (event) => {
+          observation.events.push(JSON.parse(event.data));
+        });
+
+        source.addEventListener(
+          "processing.reconcile",
+          () => {
+            clearTimeout(timeout);
+
+            window.__lifecycleStreams.push(observation);
+
+            resolve(true);
+          },
+          { once: true },
+        );
+
+        source.onerror = () => {
+          clearTimeout(timeout);
+
+          source.close();
+
+          resolve(false);
+        };
+      });
+    }, streamPath);
+  }
+
+  async function closeSubscriptions(targetPage) {
+    if (targetPage.isClosed()) return;
+
+    await targetPage.evaluate(() => {
+      for (const subscription of window.__lifecycleStreams ?? []) {
+        subscription.source.close();
+      }
+
+      window.__lifecycleStreams = [];
+    });
+  }
+
+  async function assertConnectionLimit(targetPage) {
+    const status = await targetPage.evaluate(async (path) => {
+      const controller = new AbortController();
+
+      const timeout = setTimeout(() => {
+        controller.abort();
+      }, 5000);
+
+      try {
+        const response = await fetch(path, {
+          headers: {
+            Accept: "text/event-stream",
+          },
+          signal: controller.signal,
+          cache: "no-store",
+        });
+
+        await response.body?.cancel();
+
+        return response.status;
+      } finally {
+        clearTimeout(timeout);
+        controller.abort();
+      }
+    }, streamPath);
+
+    expect(status).toBe(429);
+  }
+
+  async function verifyDelivery(targetPage, expectedCount) {
+    const feedbackId = randomUUID();
+
+    await publishProcessingNotification(workspaceId, feedbackId);
+
+    await expect
+      .poll(
+        () =>
+          targetPage.evaluate(
+            (id) =>
+              window.__lifecycleStreams.filter((subscription) =>
+                subscription.events.some((event) => event.feedbackId === id),
+              ).length,
+            feedbackId,
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(expectedCount);
+  }
+
+  try {
+    // Occupy all available subscriptions through the Next.js proxy.
+    for (let index = 0; index < 5; index++) {
+      expect(await openSubscription(page)).toBe(true);
+    }
+
+    console.log("[4.1.7.2] Five browser subscriptions established");
+
+    await assertConnectionLimit(page);
+
+    console.log("[4.1.7.2] Sixth subscription rejected with HTTP 429");
+
+    await verifyDelivery(page, 5);
+
+    console.log("[4.1.7.2] Initial notification delivery verified");
+
+    // Explicitly disconnect one EventSource.
+    const explicitCloseStartedAt = performance.now();
+
+    await page.evaluate(() => {
+      const subscription = window.__lifecycleStreams.pop();
+
+      if (!subscription) {
+        throw new Error("Missing browser subscription");
+      }
+
+      subscription.source.close();
+    });
+
+    // Wait until the released capacity can be reused.
+    await expect
+      .poll(() => openSubscription(page), {
+        timeout: 10000,
+        intervals: [100, 250, 500],
+      })
+      .toBe(true);
+
+    const explicitCloseRecoveryMs = performance.now() - explicitCloseStartedAt;
+
+    console.log(
+      "[4.1.7.2] Explicit disconnect capacity recovered " +
+        JSON.stringify({
+          recoveryMs: Math.round(explicitCloseRecoveryMs),
+        }),
+    );
+
+    await assertConnectionLimit(page);
+
+    await verifyDelivery(page, 5);
+
+    // Close the entire tab without manually closing its EventSources.
+    const tabCloseStartedAt = performance.now();
+
+    await page.close();
+
+    console.log("[4.1.7.2] Browser tab closed with five active streams");
+
+    // All five subscriptions must become available again.
+    for (let index = 0; index < 5; index++) {
+      await expect
+        .poll(() => openSubscription(secondPage), {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        })
+        .toBe(true);
+    }
+
+    const tabCloseRecoveryMs = performance.now() - tabCloseStartedAt;
+
+    console.log(
+      "[4.1.7.2] Full connection capacity recovered " +
+        JSON.stringify({
+          recoveryMs: Math.round(tabCloseRecoveryMs),
+        }),
+    );
+
+    await assertConnectionLimit(secondPage);
+
+    await verifyDelivery(secondPage, 5);
+
+    console.log(
+      "[PASS 4.1.7.2] Browser and proxy connection cleanup verified " +
+        JSON.stringify({
+          runId,
+          initialSubscriptions: 5,
+          replacementSubscriptions: 5,
+          connectionLimitStatus: 429,
+          explicitCloseRecoveryMs: Math.round(explicitCloseRecoveryMs),
+          tabCloseRecoveryMs: Math.round(tabCloseRecoveryMs),
+          notificationDeliveryVerified: true,
+        }),
+    );
+  } finally {
+    await closeSubscriptions(page);
+    await closeSubscriptions(secondPage);
+
+    if (!secondPage.isClosed()) {
+      await secondPage.close();
+    }
+  }
+});
+
 test("A22.1 — streaming authorization and workspace isolation", async ({
   page,
 }) => {
@@ -1194,7 +1426,7 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     await page.addInitScript(() => {
       const NativeEventSource = window.EventSource;
 
-      let processingStream;
+      const streamRef = { current: null };
 
       class ObservableEventSource extends NativeEventSource {
         constructor(url, options) {
@@ -1203,7 +1435,7 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
           const streamUrl = new URL(url, window.location.href);
 
           if (streamUrl.pathname === "/api/processing/events") {
-            processingStream = this;
+            streamRef.current = this;
           }
         }
       }
@@ -1211,6 +1443,8 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
       window.EventSource = ObservableEventSource;
 
       window.__interruptProcessingStream = () => {
+        const processingStream = streamRef.current;
+
         if (!processingStream) {
           throw new Error("Processing EventSource was not created.");
         }
