@@ -10,6 +10,26 @@ const measurePollingBaseline = process.env.PROCESSING_POLLING_BASELINE === "1";
 
 const verifyStreaming = process.env.PROCESSING_SSE_ENABLED === "true";
 
+const verifyStreamRecovery = process.env.PROCESSING_SSE_RECOVERY === "1";
+
+const verifyStreamFallback = process.env.PROCESSING_SSE_FALLBACK === "1";
+
+if (verifyStreamFallback && !verifyStreaming) {
+  throw new Error(
+    "Streaming fallback verification requires PROCESSING_SSE_ENABLED=true.",
+  );
+}
+
+if (verifyStreamFallback && verifyStreamRecovery) {
+  throw new Error("Run reconciliation and fallback verification separately.");
+}
+
+if (verifyStreamRecovery && !verifyStreaming) {
+  throw new Error(
+    "Streaming recovery verification requires PROCESSING_SSE_ENABLED=true.",
+  );
+}
+
 if (verifyStreaming && measurePollingBaseline) {
   throw new Error("Run the polling baseline and SSE verification separately.");
 }
@@ -148,7 +168,9 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   context,
   browser,
 }) => {
-  test.setTimeout(measurePollingBaseline ? 180_000 : 120_000);
+  test.setTimeout(
+    verifyStreamRecovery ? 240_000 : measurePollingBaseline ? 180_000 : 120_000,
+  );
 
   await page.goto("/sign-in");
   await page.getByRole("textbox", { name: "Email" }).fill(editorEmail);
@@ -419,6 +441,42 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     page.on("request", countStreamStatusRequests);
   }
 
+  if (verifyStreamFallback) {
+    await page.addInitScript(() => {
+      const NativeEventSource = window.EventSource;
+
+      let processingStream;
+
+      class ObservableEventSource extends NativeEventSource {
+        constructor(url, options) {
+          super(url, options);
+
+          const streamUrl = new URL(url, window.location.href);
+
+          if (streamUrl.pathname === "/api/processing/events") {
+            processingStream = this;
+          }
+        }
+      }
+
+      window.EventSource = ObservableEventSource;
+
+      window.__interruptProcessingStream = () => {
+        if (!processingStream) {
+          throw new Error("Processing EventSource was not created.");
+        }
+
+        if (processingStream.readyState !== NativeEventSource.OPEN) {
+          throw new Error("Processing EventSource is not open.");
+        }
+
+        processingStream.close();
+
+        processingStream.dispatchEvent(new Event("error"));
+      };
+    });
+  }
+
   await page.reload();
 
   const processingPanel = page.locator(
@@ -628,6 +686,152 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
             streamResponses,
           }),
       );
+
+      // A21.1 — periodic reconciliation and failed status retrieval.
+      if (verifyStreamRecovery) {
+        console.log("[A21.1] Starting periodic reconciliation verification");
+
+        const requestsBeforeReconciliation = statusRequests;
+        const streamsBeforeReconciliation = streamResponses;
+
+        const observationStartedAt = performance.now();
+
+        let failedRequestAt;
+        let retryRequestAt;
+        let interceptedRequests = 0;
+
+        const interceptStatusRequest = async (route) => {
+          const request = route.request();
+          const url = new URL(request.url());
+
+          const isStatusRequest =
+            request.method() === "POST" &&
+            url.pathname === streamDetailPath &&
+            Boolean(request.headers()["next-action"]);
+
+          if (!isStatusRequest) {
+            await route.continue();
+            return;
+          }
+
+          interceptedRequests += 1;
+
+          if (interceptedRequests === 1) {
+            failedRequestAt = performance.now();
+
+            console.log(
+              "[A21.1] Simulating failure of periodic status retrieval",
+            );
+
+            await route.abort("failed");
+            return;
+          }
+
+          if (interceptedRequests === 2) {
+            retryRequestAt = performance.now();
+
+            console.log("[A21.1] Automatic status retry observed");
+          }
+
+          await route.continue();
+        };
+
+        await page.route("**/*", interceptStatusRequest);
+
+        try {
+          // A20 has already observed 11 seconds of idle streaming.
+          // Wait for the remainder of the reconciliation interval.
+          await expect
+            .poll(() => interceptedRequests, {
+              timeout: 70_000,
+              intervals: [250, 500, 1000],
+            })
+            .toBeGreaterThanOrEqual(1);
+
+          const observedDelayMs = failedRequestAt - observationStartedAt;
+
+          console.log(
+            "[A21.1] Periodic reconciliation observed " +
+              JSON.stringify({
+                runId,
+                observedDelayMs: Math.round(observedDelayMs),
+                streamResponses,
+              }),
+          );
+
+          // The periodic request should not resemble five-second polling.
+          expect(observedDelayMs).toBeGreaterThanOrEqual(35_000);
+          expect(observedDelayMs).toBeLessThan(65_000);
+
+          await expect(
+            processingPanel.getByText(
+              "Couldn’t refresh processing status. Retrying automatically.",
+              { exact: true },
+            ),
+          ).toBeVisible({ timeout: 3000 });
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          await expect
+            .poll(() => interceptedRequests, {
+              timeout: 12_000,
+              intervals: [250, 500, 1000],
+            })
+            .toBeGreaterThanOrEqual(2);
+
+          const retryDelayMs = retryRequestAt - failedRequestAt;
+
+          console.log(
+            "[A21.1] Status retrieval retry " +
+              JSON.stringify({
+                runId,
+                retryDelayMs: Math.round(retryDelayMs),
+                interceptedRequests,
+              }),
+          );
+
+          expect(retryDelayMs).toBeGreaterThanOrEqual(4500);
+          expect(retryDelayMs).toBeLessThan(10_000);
+
+          await expect(
+            processingPanel.getByText("Live processing updates connected.", {
+              exact: true,
+            }),
+          ).toBeVisible({ timeout: 10000 });
+
+          await expect(
+            processingPanel.getByText(
+              "Couldn’t refresh processing status. Retrying automatically.",
+              { exact: true },
+            ),
+          ).toHaveCount(0);
+
+          await expect(
+            processingPanel.getByText("Pending", { exact: true }),
+          ).toBeVisible();
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          expect(streamResponses).toBe(streamsBeforeReconciliation);
+
+          expect(statusRequests - requestsBeforeReconciliation).toBe(2);
+
+          console.log(
+            "[PASS A21.1] Periodic reconciliation and automatic retry verified " +
+              JSON.stringify({
+                runId,
+                observedDelayMs: Math.round(observedDelayMs),
+                retryDelayMs: Math.round(retryDelayMs),
+                additionalStatusRequests:
+                  statusRequests - requestsBeforeReconciliation,
+                streamResponses,
+                draftPreserved: true,
+              }),
+          );
+        } finally {
+          await page.unroute("**/*", interceptStatusRequest);
+        }
+      }
 
       const framesBeforeCompletion = frames.length;
       const requestsBeforeCompletion = statusRequests;

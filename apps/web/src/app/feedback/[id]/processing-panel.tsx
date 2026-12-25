@@ -102,6 +102,13 @@ function RetryProcessing({ feedbackId, failureId }: RetryProcessingProps) {
 
 const POLLING_INTERVAL_MS = 5000;
 
+const STATUS_RETRY_INTERVAL_MS = 5000;
+const STREAM_RECONCILE_INTERVAL_MS = 60000;
+
+const STREAM_RECONNECT_INITIAL_MS = 1000;
+const STREAM_RECONNECT_MAX_MS = 30000;
+const STREAM_STABILITY_MS = 15000;
+
 function shouldPoll(processing: ProcessingStatus | null): boolean {
   if (!processing) return false;
 
@@ -169,10 +176,18 @@ export function ProcessingPanel({
 
   const subscriptionEnabled = streamingEnabled || pollingEnabled;
 
+  const automaticRefreshEnabled =
+    pollingEnabled ||
+    (streamingEnabled &&
+      processing?.status === "failed" &&
+      !processing.failureId);
+
   const [streamConnected, setStreamConnected] = useState(false);
 
+  const scheduleRefreshRef = useRef<(() => void) | null>(null);
+
   const needsAutomaticRefresh = useEffectEvent(() => {
-    return shouldPoll(processing);
+    return automaticRefreshEnabled;
   });
 
   const applyProcessingStatus = useEffectEvent((latest: ProcessingStatus) => {
@@ -199,28 +214,102 @@ export function ProcessingPanel({
     let connected = false;
 
     let source: EventSource | undefined;
+
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+    let reconnectDelay = STREAM_RECONNECT_INITIAL_MS;
+
+    let streamOpenedAt: number | undefined;
+
+    let statusRetryRequired = false;
+
+    let scheduledRefreshAt: number | undefined;
 
     function clearTimer() {
       clearTimeout(timer);
+
       timer = undefined;
+      scheduledRefreshAt = undefined;
     }
 
-    function schedulePolling() {
-      clearTimer();
+    function clearReconnectTimer() {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
 
+    function scheduleReconnect() {
       if (
         disposed ||
         document.hidden ||
-        connected ||
-        !needsAutomaticRefresh()
+        !streamingEnabled ||
+        reconnectTimer !== undefined ||
+        source
       ) {
         return;
       }
 
+      const delay = reconnectDelay;
+
+      reconnectDelay = Math.min(reconnectDelay * 2, STREAM_RECONNECT_MAX_MS);
+
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+
+        openStream();
+      }, delay);
+    }
+
+    function schedulePolling() {
+      if (disposed || document.hidden || inFlight) {
+        return;
+      }
+
+      let delay: number;
+
+      if (statusRetryRequired) {
+        delay = STATUS_RETRY_INTERVAL_MS;
+      } else if (connected) {
+        if (!needsAutomaticRefresh()) {
+          clearTimer();
+          return;
+        }
+
+        delay = STREAM_RECONCILE_INTERVAL_MS;
+      } else {
+        if (!needsAutomaticRefresh()) {
+          clearTimer();
+          return;
+        }
+
+        delay = POLLING_INTERVAL_MS;
+      }
+
+      const nextRefreshAt = performance.now() + delay;
+
+      if (
+        timer !== undefined &&
+        scheduledRefreshAt !== undefined &&
+        scheduledRefreshAt <= nextRefreshAt
+      ) {
+        return;
+      }
+
+      clearTimer();
+
+      scheduledRefreshAt = nextRefreshAt;
+
       timer = setTimeout(() => {
+        timer = undefined;
+        scheduledRefreshAt = undefined;
+
+        if (!statusRetryRequired && !needsAutomaticRefresh()) {
+          return;
+        }
+
         void reconcile();
-      }, POLLING_INTERVAL_MS);
+      }, delay);
     }
 
     async function reconcile() {
@@ -241,12 +330,18 @@ export function ProcessingPanel({
         if (disposed || document.hidden) return;
 
         if (latest) {
+          statusRetryRequired = false;
+
           applyProcessingStatus(latest);
         } else {
+          statusRetryRequired = true;
+
           setRefreshFailed(true);
         }
       } catch {
-        if (!disposed) {
+        if (!disposed && !document.hidden) {
+          statusRetryRequired = true;
+
           setRefreshFailed(true);
         }
       } finally {
@@ -255,6 +350,7 @@ export function ProcessingPanel({
         if (!disposed && !document.hidden) {
           if (pending) {
             pending = false;
+
             void reconcile();
           } else {
             schedulePolling();
@@ -264,8 +360,17 @@ export function ProcessingPanel({
     }
 
     function closeStream() {
+      if (
+        streamOpenedAt !== undefined &&
+        performance.now() - streamOpenedAt >= STREAM_STABILITY_MS
+      ) {
+        reconnectDelay = STREAM_RECONNECT_INITIAL_MS;
+      }
+
       source?.close();
+
       source = undefined;
+      streamOpenedAt = undefined;
       connected = false;
     }
 
@@ -277,6 +382,8 @@ export function ProcessingPanel({
         return;
       }
 
+      clearReconnectTimer();
+
       try {
         const stream = new EventSource("/api/processing/events");
 
@@ -286,9 +393,15 @@ export function ProcessingPanel({
           if (disposed || source !== stream) return;
 
           connected = true;
+
+          streamOpenedAt = performance.now();
+
           setStreamConnected(true);
 
           clearTimer();
+          clearReconnectTimer();
+
+          schedulePolling();
         };
 
         const handleEvent = (event: MessageEvent<string>) => {
@@ -305,34 +418,41 @@ export function ProcessingPanel({
         stream.onerror = () => {
           if (disposed || source !== stream) return;
 
-          connected = false;
+          closeStream();
+
           setStreamConnected(false);
 
-          if (stream.readyState === EventSource.CLOSED) {
-            closeStream();
-          }
-
           schedulePolling();
+          scheduleReconnect();
         };
 
-        // Preserve polling until the stream successfully opens.
+        // Keep polling available until the stream opens.
         schedulePolling();
       } catch {
         closeStream();
+
         setStreamConnected(false);
+
         schedulePolling();
+        scheduleReconnect();
       }
     }
 
     function handleVisibilityChange() {
       clearTimer();
+      clearReconnectTimer();
 
       if (document.hidden) {
         pending = false;
+
         closeStream();
+
         setStreamConnected(false);
+
         return;
       }
+
+      reconnectDelay = STREAM_RECONNECT_INITIAL_MS;
 
       if (streamingEnabled) {
         openStream();
@@ -340,6 +460,8 @@ export function ProcessingPanel({
 
       void reconcile();
     }
+
+    scheduleRefreshRef.current = schedulePolling;
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
@@ -353,12 +475,20 @@ export function ProcessingPanel({
       disposed = true;
       pending = false;
 
+      scheduleRefreshRef.current = null;
+
       clearTimer();
+      clearReconnectTimer();
+
       closeStream();
 
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [feedbackId, streamingEnabled, subscriptionEnabled]);
+
+  useEffect(() => {
+    scheduleRefreshRef.current?.();
+  }, [automaticRefreshEnabled, feedbackId, streamingEnabled]);
 
   function refreshStatus() {
     startTransition(() => {
