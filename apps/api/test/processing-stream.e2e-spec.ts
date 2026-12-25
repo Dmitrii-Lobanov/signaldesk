@@ -319,19 +319,190 @@ describe('Processing SSE endpoint (e2e)', () => {
     );
   }, 15000);
 
-  it('closes active streams during service shutdown', async () => {
-    const stream = await connectStream(baseUrl + path, fixture.editorCookie);
+  it('releases per-user capacity after a client disconnects', async () => {
+    const connections: Awaited<ReturnType<typeof connectStream>>[] = [];
 
     try {
-      await stream.nextFrame();
+      // Occupy all five available connections.
+      for (let index = 0; index < 5; index++) {
+        const stream = await connectStream(
+          baseUrl + path,
+          fixture.editorCookie,
+        );
 
+        connections.push(stream);
+
+        expect(await stream.nextFrame()).toEqual({
+          event: 'processing.reconcile',
+          data: {
+            schemaVersion: 1,
+          },
+        });
+      }
+
+      expect(streams.getConnectionCount()).toBe(5);
+
+      // Confirm that the connection limit is enforced.
+      await request(fixture.app.getHttpServer())
+        .get(path)
+        .set('Cookie', fixture.editorCookie)
+        .expect(429);
+
+      // Disconnect one client.
+      const disconnected = connections.pop();
+
+      if (!disconnected) {
+        throw new Error('Expected an active stream');
+      }
+
+      disconnected.close();
+
+      await waitFor(
+        'released connection capacity',
+        () => streams.getConnectionCount() === 4,
+      );
+
+      // A replacement connection must now be accepted.
+      const replacement = await connectStream(
+        baseUrl + path,
+        fixture.editorCookie,
+      );
+
+      connections.push(replacement);
+
+      expect(await replacement.nextFrame()).toEqual({
+        event: 'processing.reconcile',
+        data: {
+          schemaVersion: 1,
+        },
+      });
+
+      expect(streams.getConnectionCount()).toBe(5);
+
+      // Verify that all remaining connections still work.
+      const feedbackId = randomUUID();
+
+      await publish(fixture.workspaceId, feedbackId);
+
+      const frames = await Promise.all(
+        connections.map((connection) => connection.nextFrame()),
+      );
+
+      for (const frame of frames) {
+        expect(frame).toEqual({
+          event: 'processing.changed',
+          data: {
+            schemaVersion: 1,
+            feedbackId,
+          },
+        });
+      }
+
+      // The limit must still apply after replacement.
+      await request(fixture.app.getHttpServer())
+        .get(path)
+        .set('Cookie', fixture.editorCookie)
+        .expect(429);
+    } finally {
+      for (const connection of connections) {
+        connection.close();
+      }
+    }
+
+    await waitFor(
+      'all replacement connections to close',
+      () => streams.getConnectionCount() === 0,
+    );
+  }, 20000);
+
+  it('releases connections across repeated subscription cycles', async () => {
+    const cycles = 20;
+
+    for (let index = 0; index < cycles; index++) {
+      const stream = await connectStream(baseUrl + path, fixture.editorCookie);
+
+      try {
+        expect(await stream.nextFrame()).toEqual({
+          event: 'processing.reconcile',
+          data: {
+            schemaVersion: 1,
+          },
+        });
+
+        expect(streams.getConnectionCount()).toBe(1);
+
+        const feedbackId = randomUUID();
+
+        await publish(fixture.workspaceId, feedbackId);
+
+        expect(await stream.nextFrame()).toEqual({
+          event: 'processing.changed',
+          data: {
+            schemaVersion: 1,
+            feedbackId,
+          },
+        });
+      } finally {
+        stream.close();
+      }
+
+      await waitFor(
+        `connection cleanup after cycle ${index + 1}`,
+        () => streams.getConnectionCount() === 0,
+      );
+    }
+
+    expect(streams.getConnectionCount()).toBe(0);
+  }, 30000);
+
+  it('closes all active streams and rejects subscriptions during shutdown', async () => {
+    const connections: Awaited<ReturnType<typeof connectStream>>[] = [];
+
+    try {
+      for (const cookie of [
+        fixture.editorCookie,
+        fixture.editorCookie,
+        fixture.viewerCookie,
+      ]) {
+        const stream = await connectStream(baseUrl + path, cookie);
+
+        connections.push(stream);
+
+        expect(await stream.nextFrame()).toEqual({
+          event: 'processing.reconcile',
+          data: {
+            schemaVersion: 1,
+          },
+        });
+      }
+
+      expect(streams.getConnectionCount()).toBe(3);
+
+      // Begin service shutdown.
       streams.onModuleDestroy();
 
-      expect(await stream.nextFrame()).toBeNull();
+      const results = await Promise.all(
+        connections.map((connection) => connection.nextFrame()),
+      );
+
+      expect(results).toEqual([null, null, null]);
+
+      expect(streams.getConnectionCount()).toBe(0);
+
+      // New subscriptions must be rejected during shutdown.
+      await request(fixture.app.getHttpServer())
+        .get(path)
+        .set('Cookie', fixture.editorCookie)
+        .expect(503);
+
+      // Repeated shutdown must remain safe.
+      streams.onModuleDestroy();
 
       expect(streams.getConnectionCount()).toBe(0);
     } finally {
-      stream.close();
+      for (const connection of connections) {
+        connection.close();
+      }
     }
-  }, 10000);
+  }, 15000);
 });
