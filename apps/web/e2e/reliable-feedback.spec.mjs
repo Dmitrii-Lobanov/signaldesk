@@ -177,6 +177,240 @@ test.afterAll(async () => {
   }
 });
 
+async function publishProcessingNotification(targetWorkspaceId, feedbackId) {
+  await pool.query("SELECT pg_notify($1, $2)", [
+    "signaldesk_processing_v1",
+    JSON.stringify({
+      schemaVersion: 1,
+      workspaceId: targetWorkspaceId,
+      feedbackId,
+    }),
+  ]);
+}
+
+async function signInProcessingUser(page, email) {
+  await page.goto("/sign-in");
+
+  await page.getByRole("textbox", { name: "Email" }).fill(email);
+
+  await page.getByLabel("Password").fill(password);
+
+  await page.getByRole("button", { name: "Sign in" }).click();
+
+  await expect(page).toHaveURL("http://localhost:3100/");
+}
+
+test("A22.1 — streaming authorization and workspace isolation", async ({
+  page,
+}) => {
+  test.skip(
+    !verifyStreaming,
+    "Streaming authorization requires PROCESSING_SSE_ENABLED=true.",
+  );
+
+  test.setTimeout(60_000);
+
+  const streamPath = "/api/processing/events";
+
+  const otherWorkspaceId = randomUUID();
+
+  const foreignFeedbackId = randomUUID();
+  const authorizedFeedbackId = randomUUID();
+
+  console.log("[A22.1] Starting streaming authorization verification");
+
+  // Verify that an anonymous request cannot establish a stream.
+  await page.goto("/sign-in");
+
+  const anonymousStatus = await page.evaluate(async (path) => {
+    const response = await fetch(path, {
+      method: "GET",
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    });
+
+    await response.body?.cancel();
+
+    return response.status;
+  }, streamPath);
+
+  expect(anonymousStatus).toBe(401);
+
+  console.log("[A22.1] Anonymous subscription rejected with HTTP 401");
+
+  // Create an independent workspace without granting membership.
+  await pool.query(
+    `INSERT INTO workspaces (id, name)
+     VALUES ($1, $2)`,
+    [otherWorkspaceId, `A22 foreign workspace ${runId}`],
+  );
+
+  try {
+    await signInProcessingUser(page, editorEmail);
+
+    // Establish a real browser EventSource connection.
+    await page.evaluate((path) => {
+      const stream = new EventSource(path);
+
+      const observation = {
+        opened: false,
+        errors: 0,
+        events: [],
+      };
+
+      window.__a22Stream = stream;
+      window.__a22Observation = observation;
+
+      stream.onopen = () => {
+        observation.opened = true;
+      };
+
+      stream.onerror = () => {
+        observation.errors += 1;
+      };
+
+      stream.addEventListener("processing.reconcile", (event) => {
+        observation.events.push({
+          event: event.type,
+          data: JSON.parse(event.data),
+        });
+      });
+
+      stream.addEventListener("processing.changed", (event) => {
+        observation.events.push({
+          event: event.type,
+          data: JSON.parse(event.data),
+        });
+      });
+    }, streamPath);
+
+    await expect
+      .poll(() => page.evaluate(() => window.__a22Observation.opened), {
+        timeout: 10000,
+        intervals: [100, 250, 500],
+      })
+      .toBe(true);
+
+    // Verify initial reconciliation.
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            window.__a22Observation.events.some(
+              (event) => event.event === "processing.reconcile",
+            ),
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(true);
+
+    const initialEvents = await page.evaluate(
+      () => window.__a22Observation.events,
+    );
+
+    expect(initialEvents).toContainEqual({
+      event: "processing.reconcile",
+      data: {
+        schemaVersion: 1,
+      },
+    });
+
+    console.log("[A22.1] Authenticated editor stream established");
+
+    // Send a notification belonging to another workspace.
+    await publishProcessingNotification(otherWorkspaceId, foreignFeedbackId);
+
+    console.log("[A22.1] Foreign workspace notification published");
+
+    // Send a notification belonging to the authorized workspace.
+    await publishProcessingNotification(workspaceId, authorizedFeedbackId);
+
+    console.log("[A22.1] Authorized workspace notification published");
+
+    // The authorized event confirms that the delivery path is working.
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            (id) =>
+              window.__a22Observation.events.some(
+                (event) =>
+                  event.event === "processing.changed" &&
+                  event.data.feedbackId === id,
+              ),
+            authorizedFeedbackId,
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(true);
+
+    // Allow time for any unexpected additional delivery.
+    await page.waitForTimeout(1000);
+
+    const observation = await page.evaluate(() => window.__a22Observation);
+
+    const authorizedNotifications = observation.events.filter(
+      (event) =>
+        event.event === "processing.changed" &&
+        event.data.feedbackId === authorizedFeedbackId,
+    );
+
+    const foreignNotifications = observation.events.filter(
+      (event) =>
+        event.event === "processing.changed" &&
+        event.data.feedbackId === foreignFeedbackId,
+    );
+
+    expect(authorizedNotifications).toHaveLength(1);
+
+    expect(foreignNotifications).toHaveLength(0);
+
+    // Assert the complete public payload contract.
+    expect(authorizedNotifications[0]).toEqual({
+      event: "processing.changed",
+      data: {
+        schemaVersion: 1,
+        feedbackId: authorizedFeedbackId,
+      },
+    });
+
+    expect(observation.errors).toBe(0);
+
+    console.log(
+      "[PASS A22.1] Streaming authorization and workspace isolation verified " +
+        JSON.stringify({
+          runId,
+          anonymousStatus,
+          authenticatedStreamOpened: observation.opened,
+          authorizedNotifications: authorizedNotifications.length,
+          foreignNotifications: foreignNotifications.length,
+          streamErrors: observation.errors,
+          minimalPayloadVerified: true,
+        }),
+    );
+  } finally {
+    try {
+      await page.evaluate(() => {
+        window.__a22Stream?.close();
+
+        delete window.__a22Stream;
+        delete window.__a22Observation;
+      });
+    } finally {
+      await pool.query("DELETE FROM workspaces WHERE id = $1", [
+        otherWorkspaceId,
+      ]);
+    }
+  }
+});
+
 test("editor creates and edits feedback; history names the actor; stale edit is rejected", async ({
   page,
   context,
