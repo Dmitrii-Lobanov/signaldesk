@@ -275,7 +275,7 @@ including isolation and subsequent healthy processing.
 | --- | ----------------------------------- | ------- |
 | A20 | Real-time processing notifications  | PASS    |
 | A21 | Streaming interruption and recovery | PASS    |
-| A22 | Streaming authorization             | PLANNED |
+| A22 | Streaming authorization             | PASS    |
 | A23 | Multiple API instances              | PLANNED |
 
 Epic 4.1 scenarios do not form part of the Epic 4 implementation
@@ -592,6 +592,76 @@ Scope: Epic 4.1.
 6. Verify that unauthorized delivery stops.
 
 Pass: clients receive only authorized notifications.
+
+### Verification evidence — PASS
+
+Verified against the isolated local processing test environment
+using PostgreSQL, the NestJS API, a production Next.js build and
+Chromium through Playwright.
+
+The API streaming integration suite passed all 10 tests.
+The consolidated A22.1–A22.3 browser regression passed all
+three scenarios.
+
+| Scenario                            | Observed result                  | Status |
+| ----------------------------------- | -------------------------------- | ------ |
+| Anonymous subscription              | HTTP 401                         | PASS   |
+| Unauthorized workspace subscription | HTTP 403                         | PASS   |
+| Authorized subscription             | Stream established               | PASS   |
+| Authorized notification             | 1 received                       | PASS   |
+| Foreign workspace notification      | 0 received                       | PASS   |
+| Minimal notification payload        | Verified                         | PASS   |
+| Active membership revocation        | Stream disconnected in 107 ms    | PASS   |
+| Post-revocation notification        | 0 received                       | PASS   |
+| Revoked membership resubscription   | HTTP 403                         | PASS   |
+| Idle session expiration             | Stream disconnected in 15,037 ms | PASS   |
+| Expired session reconnection        | HTTP 401                         | PASS   |
+| Additional events after expiration  | 0                                | PASS   |
+
+Consolidated browser regression run ID:
+`97a1a825-f648-458f-88c3-b27f8e72e730`.
+
+### Production browser authorization failure handling
+
+Verified authorization loss using the production processing panel
+with an active pending job, an established SSE connection and an
+unsaved feedback draft.
+
+| Metric                                     | Session expiration | Membership revocation |
+| ------------------------------------------ | ------------------ | --------------------- |
+| Detection delay                            | 5,347 ms           | 5,348 ms              |
+| Reconnection attempts before detection     | 2                  | 2                     |
+| Additional status requests after detection | 0                  | 0                     |
+| Additional subscriptions after detection   | 0                  | 0                     |
+| Visibility change restarted requests       | No                 | No                    |
+| Unsaved draft preserved                    | Yes                | Yes                   |
+| Authorization message displayed            | Yes                | Yes                   |
+
+Session expiration run ID:
+`617cb9c4-626c-41dc-8746-91a154505503`.
+
+Membership revocation run ID:
+`209a82a6-9f3c-472d-9c70-d29dcc8a26c0`.
+
+Both scenarios included an 11-second observation period after
+authorization loss, a simulated hidden-to-visible document
+transition and a further 32-second observation period exceeding
+the maximum configured SSE reconnection delay.
+
+The revoked test membership was restored during cleanup.
+
+The A21.2 temporary streaming interruption regression also passed,
+confirming that authorization failure handling preserves automatic
+polling fallback.
+
+### Remaining limitations
+
+- Authorization changes during an already prolonged idle streaming
+  outage require additional verification.
+- Intermittent Next.js destination stream closure diagnostics
+  remain under investigation.
+- Multi-instance delivery and reverse-proxy behavior are verified
+  separately.
 
 ## A23 — Multiple API instances
 

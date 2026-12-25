@@ -3396,12 +3396,97 @@ Measurements represent individual local verification runs.
 Infrastructure interruption, reverse-proxy behavior and
 multi-instance delivery require separate verification.
 
+### A22 — Streaming authorization and access revocation
+
+Status: PASS.
+
+The processing event stream requires an authenticated session
+and membership of the requested workspace.
+
+Authorization is evaluated when establishing a subscription and
+revalidated during notification delivery and idle heartbeat
+processing.
+
+The browser receives only notifications associated with its
+authorized workspace.
+
+#### Authorization lifecycle
+
+1. An anonymous subscription is rejected with HTTP 401.
+2. An authenticated user without workspace membership receives
+   HTTP 403.
+3. An authorized client establishes an SSE connection.
+4. Processing notifications are filtered by workspace.
+5. Membership revocation or session expiration terminates the
+   active stream when the server next detects the authorization
+   change.
+6. Subsequent unauthorized subscriptions are rejected.
+
+#### Production browser recovery policy
+
+The browser distinguishes temporary connectivity failures from
+confirmed authorization failures through the authenticated
+processing status request.
+
+| Result                      | Browser behavior                                            |
+| --------------------------- | ----------------------------------------------------------- |
+| Successful status retrieval | Apply authoritative processing state                        |
+| HTTP 401                    | Stop automatic requests and display sign-in guidance        |
+| HTTP 403                    | Stop automatic requests and display workspace access denial |
+| Temporary API failure       | Continue bounded-delay recovery                             |
+| Streaming interruption      | Retain polling fallback and reconnection                    |
+
+The processing status server action returns a discriminated
+result with four possible outcomes:
+
+- success
+- unauthenticated
+- forbidden
+- unavailable
+
+Confirmed authorization loss cancels scheduled polling,
+reconnection timers and pending reconciliation work.
+The active EventSource is closed.
+
+The processing panel displays an authorization message and
+removes its refresh and retry controls.
+
+The surrounding feedback editor remains mounted to preserve
+unsaved user input.
+
+Changing document visibility does not restart automatic
+requests after authorization loss has been confirmed.
+
+#### Verification results
+
+The API streaming integration suite passed 10 tests.
+
+Browser verification covered anonymous access, workspace
+isolation, active membership revocation, idle session expiration
+and production browser retry termination.
+
+| Measurement                                           | Observed result |
+| ----------------------------------------------------- | --------------: |
+| Foreign workspace notifications received              |               0 |
+| Unauthorized notifications after revocation           |               0 |
+| Active stream revocation detection                    |          107 ms |
+| Idle session expiration detection                     |       15,037 ms |
+| Production browser session expiration detection       |        5,347 ms |
+| Production browser membership revocation detection    |        5,348 ms |
+| Automatic requests after confirmed authorization loss |               0 |
+
+Measurements represent individual local verification runs.
+
+Detailed acceptance evidence is recorded in
+[Processing acceptance criteria](operations/PROCESSING_ACCEPTANCE.md#a22--streaming-authorization).
+
 #### Remaining verification
 
-- A22 — Streaming authorization.
+- Connection cleanup and graceful shutdown.
 - A23 — Multiple API instances.
 - Reverse-proxy streaming behavior.
 - Workload and resource consumption measurements.
+- Authorization changes during prolonged idle streaming outages.
 
 Investigate the intermittent Next.js destination stream closure
 message observed during browser verification.
