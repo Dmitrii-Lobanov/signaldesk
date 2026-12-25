@@ -14,6 +14,20 @@ const verifyStreamRecovery = process.env.PROCESSING_SSE_RECOVERY === "1";
 
 const verifyStreamFallback = process.env.PROCESSING_SSE_FALLBACK === "1";
 
+const verifyStreamReconnect = process.env.PROCESSING_SSE_RECONNECT === "1";
+
+if (verifyStreamReconnect && !verifyStreaming) {
+  throw new Error(
+    "Reconnection verification requires PROCESSING_SSE_ENABLED=true.",
+  );
+}
+
+if (verifyStreamReconnect && (verifyStreamFallback || verifyStreamRecovery)) {
+  throw new Error(
+    "Run reconnection, fallback and reconciliation verification separately.",
+  );
+}
+
 if (verifyStreamFallback && !verifyStreaming) {
   throw new Error(
     "Streaming fallback verification requires PROCESSING_SSE_ENABLED=true.",
@@ -441,7 +455,7 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
     page.on("request", countStreamStatusRequests);
   }
 
-  if (verifyStreamFallback) {
+  if (verifyStreamFallback || verifyStreamReconnect) {
     await page.addInitScript(() => {
       const NativeEventSource = window.EventSource;
 
@@ -831,6 +845,519 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
         } finally {
           await page.unroute("**/*", interceptStatusRequest);
         }
+      }
+
+      // A21.2 — streaming interruption and polling fallback.
+      if (verifyStreamFallback) {
+        console.log("[A21.2] Starting streaming interruption verification");
+
+        const streamPattern = "**/api/processing/events";
+
+        const streamsBeforeOutage = streamResponses;
+        const framesBeforeOutage = frames.length;
+
+        const reconnectAttempts = [];
+        const fallbackRequests = [];
+
+        let outageStartedAt;
+
+        const rejectStream = async (route) => {
+          reconnectAttempts.push(performance.now());
+
+          console.log(
+            "[A21.2] Blocking SSE reconnection attempt " +
+              reconnectAttempts.length,
+          );
+
+          await route.abort("connectionrefused");
+        };
+
+        function observeFallbackRequest(request) {
+          const url = new URL(request.url());
+
+          if (
+            request.method() === "POST" &&
+            url.pathname === streamDetailPath &&
+            Boolean(request.headers()["next-action"])
+          ) {
+            fallbackRequests.push(performance.now());
+          }
+        }
+
+        await page.route(streamPattern, rejectStream);
+
+        page.on("request", observeFallbackRequest);
+
+        try {
+          outageStartedAt = performance.now();
+
+          await page.evaluate(() => {
+            window.__interruptProcessingStream();
+          });
+
+          console.log("[A21.2] Active SSE stream interrupted");
+
+          await expect(
+            processingPanel.getByText(
+              "Status updates automatically every 5 seconds.",
+              { exact: true },
+            ),
+          ).toBeVisible({ timeout: 5000 });
+
+          await expect(
+            processingPanel.getByText("Live processing updates connected.", {
+              exact: true,
+            }),
+          ).toHaveCount(0);
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          // Verify that reconnection attempts continue.
+          await expect
+            .poll(() => reconnectAttempts.length, {
+              timeout: 12000,
+              intervals: [250, 500, 1000],
+            })
+            .toBeGreaterThanOrEqual(2);
+
+          // Observe two fallback polling requests.
+          await expect
+            .poll(() => fallbackRequests.length, {
+              timeout: 16000,
+              intervals: [250, 500, 1000],
+            })
+            .toBeGreaterThanOrEqual(2);
+
+          const firstPollDelayMs = fallbackRequests[0] - outageStartedAt;
+
+          const pollingIntervalMs = fallbackRequests[1] - fallbackRequests[0];
+
+          console.log(
+            "[A21.2] Polling fallback observed " +
+              JSON.stringify({
+                runId,
+                firstPollDelayMs: Math.round(firstPollDelayMs),
+                pollingIntervalMs: Math.round(pollingIntervalMs),
+                reconnectAttempts: reconnectAttempts.length,
+                fallbackRequests: fallbackRequests.length,
+                streamResponses,
+              }),
+          );
+
+          expect(firstPollDelayMs).toBeGreaterThanOrEqual(4500);
+          expect(firstPollDelayMs).toBeLessThan(10000);
+
+          expect(pollingIntervalMs).toBeGreaterThanOrEqual(4500);
+          expect(pollingIntervalMs).toBeLessThan(10000);
+
+          expect(streamResponses).toBe(streamsBeforeOutage);
+
+          await expect(
+            processingPanel.getByText("Pending", { exact: true }),
+          ).toBeVisible();
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          // Let the observed pending request settle before completion.
+          await page.waitForTimeout(500);
+
+          const requestsBeforeCompletion = statusRequests;
+
+          // Simulate worker completion while SSE remains unavailable.
+          const completion = await pool.query(
+            `UPDATE feedback_processing_jobs
+             SET status = 'completed',
+                 result = $2::jsonb
+             WHERE id = $1
+               AND status = 'pending'
+             RETURNING id`,
+            [
+              replayJobs.rows[0].id,
+              JSON.stringify({
+                processorVersion: "feedback-normalization-v1",
+                wordCount: 8,
+                characterCount: 42,
+              }),
+            ],
+          );
+
+          const completionObservedAt = performance.now();
+
+          expect(completion.rowCount).toBe(1);
+
+          await expect(
+            processingPanel.getByText("Completed", { exact: true }),
+          ).toBeVisible({ timeout: 15000 });
+
+          const completionToVisibleMs =
+            performance.now() - completionObservedAt;
+
+          expect(statusRequests).toBeGreaterThan(requestsBeforeCompletion);
+
+          expect(streamResponses).toBe(streamsBeforeOutage);
+
+          const completionNotification = frames
+            .slice(framesBeforeOutage)
+            .find(
+              (frame) =>
+                frame.event === "processing.changed" &&
+                frame.data?.feedbackId === createdFeedbackId,
+            );
+
+          expect(completionNotification).toBeUndefined();
+
+          const latestJob = processingHistory.locator("ol > li").first();
+
+          await expect(latestJob).toContainText("Revision 2 · Replay", {
+            timeout: 10000,
+          });
+
+          await expect(
+            latestJob.getByText("Completed", { exact: true }),
+          ).toBeVisible({ timeout: 10000 });
+
+          await expect(
+            processingPanel.getByText("8", { exact: true }),
+          ).toBeVisible();
+
+          await expect(
+            processingPanel.getByText("42", { exact: true }),
+          ).toBeVisible();
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          const requestsAfterCompletion = statusRequests;
+
+          // Terminal processing must stop fallback polling.
+          await page.waitForTimeout(6500);
+
+          expect(statusRequests).toBe(requestsAfterCompletion);
+
+          expect(streamResponses).toBe(streamsBeforeOutage);
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          console.log(
+            "[PASS A21.2] Streaming interruption and polling fallback verified " +
+              JSON.stringify({
+                runId,
+                reconnectAttempts: reconnectAttempts.length,
+                fallbackRequests: fallbackRequests.length,
+                firstPollDelayMs: Math.round(firstPollDelayMs),
+                pollingIntervalMs: Math.round(pollingIntervalMs),
+                completionToVisibleMs: Math.round(completionToVisibleMs),
+                terminalAdditionalRequests:
+                  statusRequests - requestsAfterCompletion,
+                streamResponses,
+                completionNotificationReceived: false,
+                draftPreserved: true,
+                processingHistoryUpdated: true,
+              }),
+          );
+        } finally {
+          page.off("request", observeFallbackRequest);
+
+          await page.unroute(streamPattern, rejectStream);
+        }
+
+        return;
+      }
+
+      // A21.3 — reconnection and missed-state recovery.
+      if (verifyStreamReconnect) {
+        console.log(
+          "[A21.3] Starting reconnection and missed-state verification",
+        );
+
+        const streamPattern = "**/api/processing/events";
+
+        const streamsBeforeOutage = streamResponses;
+        const framesBeforeOutage = frames.length;
+        const requestsBeforeOutage = statusRequests;
+
+        const reconnectGate = Promise.withResolvers();
+
+        let reconnectAttempts = 0;
+        let reconnectAttemptAt;
+
+        const holdReconnection = async (route) => {
+          reconnectAttempts += 1;
+
+          if (reconnectAttempts === 1) {
+            reconnectAttemptAt = performance.now();
+
+            console.log("[A21.3] Reconnection request intercepted");
+
+            await reconnectGate.promise;
+          }
+
+          await route.continue();
+        };
+
+        await page.route(streamPattern, holdReconnection);
+
+        try {
+          const outageStartedAt = performance.now();
+
+          await page.evaluate(() => {
+            window.__interruptProcessingStream();
+          });
+
+          console.log("[A21.3] Active SSE stream interrupted");
+
+          await expect(
+            processingPanel.getByText(
+              "Status updates automatically every 5 seconds.",
+              { exact: true },
+            ),
+          ).toBeVisible({ timeout: 3000 });
+
+          // Wait until the browser has attempted to reconnect.
+          // The request remains blocked by reconnectGate.
+          await expect
+            .poll(() => reconnectAttempts, {
+              timeout: 3500,
+              intervals: [50, 100, 200],
+            })
+            .toBe(1);
+
+          const reconnectDelayMs = reconnectAttemptAt - outageStartedAt;
+
+          expect(reconnectDelayMs).toBeGreaterThanOrEqual(800);
+          expect(reconnectDelayMs).toBeLessThan(3500);
+
+          expect(streamResponses).toBe(streamsBeforeOutage);
+
+          expect(statusRequests).toBe(requestsBeforeOutage);
+
+          await expect(
+            processingPanel.getByText("Pending", { exact: true }),
+          ).toBeVisible();
+
+          // Commit completion while the replacement SSE connection
+          // is still blocked.
+          const completion = await pool.query(
+            `UPDATE feedback_processing_jobs
+             SET status = 'completed',
+                 result = $2::jsonb
+             WHERE id = $1
+               AND status = 'pending'
+             RETURNING id`,
+            [
+              replayJobs.rows[0].id,
+              JSON.stringify({
+                processorVersion: "feedback-normalization-v1",
+                wordCount: 8,
+                characterCount: 42,
+              }),
+            ],
+          );
+
+          expect(completion.rowCount).toBe(1);
+
+          const completionObservedAt = performance.now();
+
+          console.log("[A21.3] Completion committed during outage");
+
+          expect(streamResponses).toBe(streamsBeforeOutage);
+
+          expect(statusRequests).toBe(requestsBeforeOutage);
+
+          await expect(
+            processingPanel.getByText("Pending", { exact: true }),
+          ).toBeVisible();
+
+          const outageFrames = frames.slice(framesBeforeOutage);
+
+          expect(
+            outageFrames.some(
+              (frame) =>
+                frame.event === "processing.changed" &&
+                frame.data?.feedbackId === createdFeedbackId,
+            ),
+          ).toBe(false);
+
+          const framesBeforeReconnect = frames.length;
+
+          // Allow the held connection request to reach the API.
+          const connectivityRestoredAt = performance.now();
+
+          reconnectGate.resolve();
+
+          console.log("[A21.3] Connectivity restored");
+
+          await expect
+            .poll(() => streamResponses, {
+              timeout: 5000,
+              intervals: [50, 100, 200],
+            })
+            .toBe(streamsBeforeOutage + 1);
+
+          // Each newly established stream must request reconciliation.
+          await expect
+            .poll(
+              () =>
+                frames
+                  .slice(framesBeforeReconnect)
+                  .some(
+                    (frame) =>
+                      frame.event === "processing.reconcile" &&
+                      frame.data?.schemaVersion === 1,
+                  ),
+              {
+                timeout: 5000,
+                intervals: [50, 100, 200],
+              },
+            )
+            .toBe(true);
+
+          await expect(
+            processingPanel.getByText("Completed", { exact: true }),
+          ).toBeVisible({ timeout: 5000 });
+
+          const completionVisibleAt = performance.now();
+
+          const outageToVisibleMs = completionVisibleAt - outageStartedAt;
+
+          const restoreToVisibleMs =
+            completionVisibleAt - connectivityRestoredAt;
+
+          const completionToVisibleMs =
+            completionVisibleAt - completionObservedAt;
+
+          const recoveryFrames = frames.slice(framesBeforeReconnect);
+
+          // Recovery must not depend on receiving the missed event.
+          expect(
+            recoveryFrames.some(
+              (frame) =>
+                frame.event === "processing.changed" &&
+                frame.data?.feedbackId === createdFeedbackId,
+            ),
+          ).toBe(false);
+
+          expect(statusRequests).toBeGreaterThan(requestsBeforeOutage);
+
+          // Recover before the first five-second fallback poll.
+          expect(outageToVisibleMs).toBeLessThan(5000);
+
+          expect(reconnectAttempts).toBe(1);
+
+          console.log(
+            "[A21.3] Missed processing state recovered " +
+              JSON.stringify({
+                runId,
+                reconnectDelayMs: Math.round(reconnectDelayMs),
+                outageToVisibleMs: Math.round(outageToVisibleMs),
+                restoreToVisibleMs: Math.round(restoreToVisibleMs),
+                completionToVisibleMs: Math.round(completionToVisibleMs),
+                streamResponses,
+                reconnectAttempts,
+                additionalStatusRequests: statusRequests - requestsBeforeOutage,
+              }),
+          );
+
+          const latestJob = processingHistory.locator("ol > li").first();
+
+          await expect(latestJob).toContainText("Revision 2 · Replay", {
+            timeout: 10000,
+          });
+
+          await expect(
+            latestJob.getByText("Completed", { exact: true }),
+          ).toBeVisible({ timeout: 10000 });
+
+          await expect(
+            processingPanel.getByText("8", { exact: true }),
+          ).toBeVisible();
+
+          await expect(
+            processingPanel.getByText("42", { exact: true }),
+          ).toBeVisible();
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          // Verify that the restored stream delivers future events.
+          const framesBeforeProbe = frames.length;
+          const requestsBeforeProbe = statusRequests;
+
+          await pool.query("SELECT pg_notify($1, $2)", [
+            "signaldesk_processing_v1",
+            JSON.stringify({
+              schemaVersion: 1,
+              workspaceId,
+              feedbackId: createdFeedbackId,
+            }),
+          ]);
+
+          await expect
+            .poll(
+              () =>
+                frames
+                  .slice(framesBeforeProbe)
+                  .filter(
+                    (frame) =>
+                      frame.event === "processing.changed" &&
+                      frame.data?.feedbackId === createdFeedbackId,
+                  ).length,
+              {
+                timeout: 5000,
+                intervals: [50, 100, 200],
+              },
+            )
+            .toBe(1);
+
+          await expect
+            .poll(() => statusRequests, {
+              timeout: 5000,
+              intervals: [50, 100, 200],
+            })
+            .toBe(requestsBeforeProbe + 1);
+
+          // Observe more than one normal polling interval.
+          await page.waitForTimeout(6500);
+
+          expect(streamResponses).toBe(streamsBeforeOutage + 1);
+          expect(reconnectAttempts).toBe(1);
+
+          expect(statusRequests).toBe(requestsBeforeProbe + 1);
+
+          const probeNotifications = frames
+            .slice(framesBeforeProbe)
+            .filter(
+              (frame) =>
+                frame.event === "processing.changed" &&
+                frame.data?.feedbackId === createdFeedbackId,
+            );
+
+          expect(probeNotifications).toHaveLength(1);
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          console.log(
+            "[PASS A21.3] Reconnection and missed-state recovery verified " +
+              JSON.stringify({
+                runId,
+                reconnectDelayMs: Math.round(reconnectDelayMs),
+                outageToVisibleMs: Math.round(outageToVisibleMs),
+                restoreToVisibleMs: Math.round(restoreToVisibleMs),
+                streamResponses,
+                reconnectAttempts,
+                missedCompletionNotification: true,
+                recoveredBeforeFallback: true,
+                restoredNotificationCount: probeNotifications.length,
+                restoredStatusRequests: statusRequests - requestsBeforeProbe,
+                draftPreserved: true,
+                processingHistoryUpdated: true,
+              }),
+          );
+        } finally {
+          reconnectGate.resolve();
+
+          await page.unroute(streamPattern, holdReconnection);
+        }
+
+        return;
       }
 
       const framesBeforeCompletion = frames.length;
