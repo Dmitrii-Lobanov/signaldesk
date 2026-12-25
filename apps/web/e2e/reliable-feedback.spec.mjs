@@ -411,6 +411,242 @@ test("A22.1 — streaming authorization and workspace isolation", async ({
   }
 });
 
+test("A22.2 — active stream terminates after workspace membership revocation", async ({
+  page,
+}) => {
+  test.skip(
+    !verifyStreaming,
+    "Streaming authorization requires PROCESSING_SSE_ENABLED=true.",
+  );
+
+  test.setTimeout(60_000);
+
+  const streamPath = "/api/processing/events";
+
+  const authorizedFeedbackId = randomUUID();
+  const revokedFeedbackId = randomUUID();
+
+  let revokedRole;
+
+  console.log("[A22.2] Starting membership revocation verification");
+
+  try {
+    await signInProcessingUser(page, editorEmail);
+
+    // Establish a real authenticated browser stream.
+    await page.evaluate((path) => {
+      const stream = new EventSource(path);
+
+      const observation = {
+        opened: false,
+        disconnected: false,
+        errors: 0,
+        events: [],
+      };
+
+      window.__a22Stream = stream;
+      window.__a22Observation = observation;
+
+      stream.onopen = () => {
+        observation.opened = true;
+      };
+
+      stream.onerror = () => {
+        observation.errors += 1;
+        observation.disconnected = true;
+
+        // Prevent native automatic reconnection so that the
+        // subsequent subscription can be verified explicitly.
+        stream.close();
+      };
+
+      stream.addEventListener("processing.reconcile", (event) => {
+        observation.events.push({
+          event: event.type,
+          data: JSON.parse(event.data),
+        });
+      });
+
+      stream.addEventListener("processing.changed", (event) => {
+        observation.events.push({
+          event: event.type,
+          data: JSON.parse(event.data),
+        });
+      });
+    }, streamPath);
+
+    await expect
+      .poll(() => page.evaluate(() => window.__a22Observation.opened), {
+        timeout: 10000,
+        intervals: [100, 250, 500],
+      })
+      .toBe(true);
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            window.__a22Observation.events.some(
+              (event) => event.event === "processing.reconcile",
+            ),
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(true);
+
+    console.log("[A22.2] Authenticated editor stream established");
+
+    // Positive control: delivery must work before revocation.
+    await publishProcessingNotification(workspaceId, authorizedFeedbackId);
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            (id) =>
+              window.__a22Observation.events.some(
+                (event) =>
+                  event.event === "processing.changed" &&
+                  event.data.feedbackId === id,
+              ),
+            authorizedFeedbackId,
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(true);
+
+    const beforeRevocation = await page.evaluate(() => window.__a22Observation);
+
+    expect(beforeRevocation.disconnected).toBe(false);
+    expect(beforeRevocation.errors).toBe(0);
+
+    console.log("[A22.2] Authorized delivery verified before revocation");
+
+    // Remove only the membership belonging to this test editor.
+    const revocation = await pool.query(
+      `DELETE FROM workspace_memberships
+       WHERE workspace_id = $1
+         AND user_id = $2
+       RETURNING role`,
+      [workspaceId, editorUserId],
+    );
+
+    revokedRole = revocation.rows[0]?.role;
+
+    expect(revocation.rowCount).toBe(1);
+    expect(revokedRole).toBe("editor");
+
+    const revokedAt = performance.now();
+
+    console.log("[A22.2] Editor workspace membership revoked");
+
+    // Publishing another notification forces authorization
+    // revalidation before any further event delivery.
+    await publishProcessingNotification(workspaceId, revokedFeedbackId);
+
+    console.log("[A22.2] Post-revocation notification published");
+
+    await expect
+      .poll(() => page.evaluate(() => window.__a22Observation.disconnected), {
+        timeout: 10000,
+        intervals: [100, 250, 500],
+      })
+      .toBe(true);
+
+    const disconnectDelayMs = performance.now() - revokedAt;
+
+    const afterRevocation = await page.evaluate(() => window.__a22Observation);
+
+    const authorizedNotifications = afterRevocation.events.filter(
+      (event) =>
+        event.event === "processing.changed" &&
+        event.data.feedbackId === authorizedFeedbackId,
+    );
+
+    const unauthorizedNotifications = afterRevocation.events.filter(
+      (event) =>
+        event.event === "processing.changed" &&
+        event.data.feedbackId === revokedFeedbackId,
+    );
+
+    expect(authorizedNotifications).toHaveLength(1);
+    expect(unauthorizedNotifications).toHaveLength(0);
+
+    expect(afterRevocation.disconnected).toBe(true);
+    expect(afterRevocation.errors).toBe(1);
+
+    console.log(
+      "[A22.2] Active stream disconnected " +
+        JSON.stringify({
+          runId,
+          disconnectDelayMs: Math.round(disconnectDelayMs),
+          unauthorizedNotifications: unauthorizedNotifications.length,
+        }),
+    );
+
+    // The session remains authenticated, but workspace access
+    // has been revoked.
+    const resubscriptionStatus = await page.evaluate(async (path) => {
+      const response = await fetch(path, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
+
+      await response.body?.cancel();
+
+      return response.status;
+    }, streamPath);
+
+    expect(resubscriptionStatus).toBe(403);
+
+    console.log(
+      "[PASS A22.2] Active membership revocation verified " +
+        JSON.stringify({
+          runId,
+          authorizedNotifications: authorizedNotifications.length,
+          unauthorizedNotifications: unauthorizedNotifications.length,
+          disconnectDelayMs: Math.round(disconnectDelayMs),
+          streamDisconnected: afterRevocation.disconnected,
+          resubscriptionStatus,
+        }),
+    );
+  } finally {
+    try {
+      await page.evaluate(() => {
+        window.__a22Stream?.close();
+
+        delete window.__a22Stream;
+        delete window.__a22Observation;
+      });
+    } finally {
+      if (revokedRole) {
+        const restoration = await pool.query(
+          `INSERT INTO workspace_memberships (
+             workspace_id,
+             user_id,
+             role
+           )
+           VALUES ($1, $2, $3)
+           RETURNING role`,
+          [workspaceId, editorUserId, revokedRole],
+        );
+
+        expect(restoration.rowCount).toBe(1);
+
+        console.log("[A22.2] Test editor membership restored");
+      }
+    }
+  }
+});
+
 test("editor creates and edits feedback; history names the actor; stale edit is rejected", async ({
   page,
   context,
