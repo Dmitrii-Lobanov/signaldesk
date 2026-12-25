@@ -647,6 +647,248 @@ test("A22.2 — active stream terminates after workspace membership revocation",
   }
 });
 
+test("A22.3 — expired session terminates idle SSE and rejects reconnection", async ({
+  page,
+}) => {
+  test.skip(
+    !verifyStreaming,
+    "Streaming authorization requires PROCESSING_SSE_ENABLED=true.",
+  );
+
+  test.setTimeout(60_000);
+
+  const streamPath = "/api/processing/events";
+
+  const authorizedFeedbackId = randomUUID();
+
+  const streamStatuses = [];
+
+  function observeStreamResponse(response) {
+    const url = new URL(response.url());
+
+    if (url.pathname === streamPath && response.request().method() === "GET") {
+      streamStatuses.push(response.status());
+    }
+  }
+
+  page.on("response", observeStreamResponse);
+
+  console.log("[A22.3] Starting session expiration verification");
+
+  try {
+    await signInProcessingUser(page, viewerEmail);
+
+    // Locate the session created for this isolated test viewer.
+    const sessions = await pool.query(
+      `SELECT s.id
+       FROM "session" s
+       JOIN "user" u ON u.id = s."userId"
+       WHERE u.email = $1
+         AND s."expiresAt" > clock_timestamp()
+       ORDER BY s."createdAt" DESC`,
+      [viewerEmail],
+    );
+
+    expect(sessions.rowCount).toBe(1);
+
+    const sessionId = sessions.rows[0].id;
+
+    // Establish a real browser EventSource connection.
+    await page.evaluate((path) => {
+      const stream = new EventSource(path);
+
+      const observation = {
+        opens: 0,
+        errors: 0,
+        events: [],
+      };
+
+      window.__a22Stream = stream;
+      window.__a22Observation = observation;
+
+      stream.onopen = () => {
+        observation.opens += 1;
+      };
+
+      stream.onerror = () => {
+        observation.errors += 1;
+      };
+
+      stream.addEventListener("processing.reconcile", (event) => {
+        observation.events.push({
+          event: event.type,
+          data: JSON.parse(event.data),
+        });
+      });
+
+      stream.addEventListener("processing.changed", (event) => {
+        observation.events.push({
+          event: event.type,
+          data: JSON.parse(event.data),
+        });
+      });
+    }, streamPath);
+
+    await expect
+      .poll(() => page.evaluate(() => window.__a22Observation.opens), {
+        timeout: 10000,
+        intervals: [100, 250, 500],
+      })
+      .toBe(1);
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            window.__a22Observation.events.some(
+              (event) => event.event === "processing.reconcile",
+            ),
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(true);
+
+    expect(streamStatuses).toEqual([200]);
+
+    console.log("[A22.3] Authenticated viewer stream established");
+
+    // Positive control: notifications must work before expiration.
+    await publishProcessingNotification(workspaceId, authorizedFeedbackId);
+
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            (id) =>
+              window.__a22Observation.events.some(
+                (event) =>
+                  event.event === "processing.changed" &&
+                  event.data.feedbackId === id,
+              ),
+            authorizedFeedbackId,
+          ),
+        {
+          timeout: 10000,
+          intervals: [100, 250, 500],
+        },
+      )
+      .toBe(true);
+
+    const beforeExpiration = await page.evaluate(() => window.__a22Observation);
+
+    expect(beforeExpiration.opens).toBe(1);
+    expect(beforeExpiration.errors).toBe(0);
+
+    console.log("[A22.3] Authorized delivery verified before expiration");
+
+    // Expire only this test viewer's session.
+    const expiration = await pool.query(
+      `UPDATE "session"
+       SET "expiresAt" = clock_timestamp() - interval '1 minute'
+       WHERE id = $1
+         AND "userId" = (
+           SELECT id FROM "user" WHERE email = $2
+         )
+       RETURNING id`,
+      [sessionId, viewerEmail],
+    );
+
+    expect(expiration.rowCount).toBe(1);
+
+    const expiredAt = performance.now();
+
+    console.log("[A22.3] Test viewer session expired");
+
+    // Do not publish any further notification.
+    // The idle heartbeat must detect the expired session.
+    await expect
+      .poll(() => page.evaluate(() => window.__a22Observation.errors), {
+        timeout: 25000,
+        intervals: [100, 250, 500],
+      })
+      .toBeGreaterThanOrEqual(1);
+
+    const disconnectDelayMs = performance.now() - expiredAt;
+
+    console.log(
+      "[A22.3] Idle stream disconnected " +
+        JSON.stringify({
+          runId,
+          disconnectDelayMs: Math.round(disconnectDelayMs),
+        }),
+    );
+
+    expect(disconnectDelayMs).toBeLessThan(25000);
+
+    // Observe the browser's native EventSource reconnection.
+    await expect
+      .poll(() => streamStatuses.includes(401), {
+        timeout: 15000,
+        intervals: [100, 250, 500],
+      })
+      .toBe(true);
+
+    console.log("[A22.3] Automatic reconnection rejected with HTTP 401");
+
+    const afterExpiration = await page.evaluate(() => window.__a22Observation);
+
+    const successfulSubscriptions = streamStatuses.filter(
+      (status) => status === 200,
+    );
+
+    const rejectedSubscriptions = streamStatuses.filter(
+      (status) => status === 401,
+    );
+
+    expect(successfulSubscriptions).toHaveLength(1);
+
+    expect(rejectedSubscriptions.length).toBeGreaterThanOrEqual(1);
+
+    expect(afterExpiration.opens).toBe(1);
+
+    expect(afterExpiration.events).toEqual(beforeExpiration.events);
+
+    // Verify that workspace membership was preserved.
+    const membership = await pool.query(
+      `SELECT m.role
+       FROM workspace_memberships m
+       JOIN "user" u ON u.id = m.user_id
+       WHERE m.workspace_id = $1
+         AND u.email = $2`,
+      [workspaceId, viewerEmail],
+    );
+
+    expect(membership.rowCount).toBe(1);
+    expect(membership.rows[0].role).toBe("viewer");
+
+    console.log(
+      "[PASS A22.3] Session expiration and reconnection rejection verified " +
+        JSON.stringify({
+          runId,
+          disconnectDelayMs: Math.round(disconnectDelayMs),
+          successfulSubscriptions: successfulSubscriptions.length,
+          rejectedSubscriptions: rejectedSubscriptions.length,
+          streamStatuses,
+          additionalEvents:
+            afterExpiration.events.length - beforeExpiration.events.length,
+          membershipPreserved: true,
+        }),
+    );
+  } finally {
+    page.off("response", observeStreamResponse);
+
+    await page.evaluate(() => {
+      window.__a22Stream?.close();
+
+      delete window.__a22Stream;
+      delete window.__a22Observation;
+    });
+  }
+});
+
 test("editor creates and edits feedback; history names the actor; stale edit is rejected", async ({
   page,
   context,
