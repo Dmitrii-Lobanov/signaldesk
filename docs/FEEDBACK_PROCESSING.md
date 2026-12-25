@@ -3264,12 +3264,12 @@ The PROCESSING_SSE_ENABLED feature flag defaults to false.
 
 #### A19 and A20 measurements
 
-| Metric | A19 polling | A20 SSE |
-| --- | ---: | ---: |
-| Completion-to-visible latency | 5364 ms | 64 ms |
-| Average polling interval | 5022 ms | N/A |
-| Estimated polling requests per minute | 11.95 | N/A |
-| Additional terminal requests over 6.5 seconds | 0 | 0 |
+| Metric                                        | A19 polling | A20 SSE |
+| --------------------------------------------- | ----------: | ------: |
+| Completion-to-visible latency                 |     5364 ms |   64 ms |
+| Average polling interval                      |     5022 ms |     N/A |
+| Estimated polling requests per minute         |       11.95 |     N/A |
+| Additional terminal requests over 6.5 seconds |           0 |       0 |
 
 A19 passed in 57.7 seconds.
 A20 passed in 30.3 seconds.
@@ -3294,11 +3294,114 @@ to the Playwright visibility assertion.
 These measurements represent individual local verification runs.
 Repeated workload measurements remain pending.
 
+### Streaming interruption and recovery verification
+
+Verified on 2026-12-24 and 2026-12-25.
+
+Implementation and verification commits:
+
+- `7b196a4` — SSE reconnection, periodic reconciliation and automatic retries.
+- `574ae98` — Polling fallback and missed-state recovery verification.
+
+#### Recovery policy
+
+| Mechanism                        | Configuration |
+| -------------------------------- | ------------: |
+| Ordinary polling interval        |     5 seconds |
+| Failed status retrieval retry    |     5 seconds |
+| Periodic reconciliation interval |    60 seconds |
+| Initial reconnection delay       |      1 second |
+| Maximum reconnection delay       |    30 seconds |
+| Connection stability threshold   |    15 seconds |
+
+The browser manages polling and reconnection using independent
+timers. Reconnection attempts use bounded exponential backoff.
+
+Concurrent status retrieval requests are coalesced.
+
+#### A21.1 — Periodic reconciliation and automatic retry
+
+Playwright interrupted one periodic status retrieval while the
+authenticated SSE connection remained available.
+
+| Measurement                                                 |   Result |
+| ----------------------------------------------------------- | -------: |
+| Remaining reconciliation interval after initial observation | 47917 ms |
+| Automatic retry delay                                       |  5022 ms |
+| Status retrieval attempts                                   |        2 |
+| Successful SSE connections                                  |        1 |
+
+The browser displayed the retrieval failure, retried automatically
+and restored the processing panel without recreating the stream.
+
+Unsaved feedback edits were preserved.
+
+Result — PASS.
+
+#### A21.2 — Streaming interruption and polling fallback
+
+Playwright interrupted the active EventSource connection and
+blocked subsequent streaming requests while ordinary HTTP
+requests remained available.
+
+| Measurement                          |  Result |
+| ------------------------------------ | ------: |
+| Blocked reconnection attempts        |       4 |
+| First fallback poll                  | 5011 ms |
+| Fallback polling interval            | 5076 ms |
+| Total fallback requests              |       3 |
+| Completion-to-visible latency        | 4404 ms |
+| Additional terminal polling requests |       0 |
+
+Processing completion was recovered through HTTP polling without
+receiving a matching SSE completion notification.
+
+Processing history and unsaved edits were preserved.
+
+Result — PASS.
+
+#### A21.3 — Reconnection and missed-state recovery
+
+Playwright interrupted the active stream and held the replacement
+connection request until processing completion was committed.
+
+After the connection was released, the browser received a
+reconciliation event and retrieved authoritative processing state.
+
+| Measurement                                 |  Result |
+| ------------------------------------------- | ------: |
+| Initial reconnection delay                  | 1007 ms |
+| Outage-to-visible latency                   | 1251 ms |
+| Connectivity restoration-to-visible latency |   55 ms |
+| Reconnection attempts                       |       1 |
+| Total successful stream connections         |       2 |
+| Additional recovery status requests         |       1 |
+
+The browser recovered completion before the first fallback poll.
+
+A subsequent PostgreSQL notification produced exactly one
+observed processing notification and one status retrieval.
+
+No duplicate browser subscriptions were observed.
+
+Result — PASS.
+
+#### Verification boundaries
+
+These scenarios use controlled browser-level network interruption
+and committed database updates to simulate worker completion.
+
+Measurements represent individual local verification runs.
+
+Infrastructure interruption, reverse-proxy behavior and
+multi-instance delivery require separate verification.
+
 #### Remaining verification
 
-- A21 — Streaming interruption and recovery.
 - A22 — Streaming authorization.
-- A23 — Deployment and workload verification.
+- A23 — Multiple API instances.
+- Reverse-proxy streaming behavior.
+- Workload and resource consumption measurements.
 
 Investigate the intermittent Next.js destination stream closure
 message observed during browser verification.

@@ -274,7 +274,7 @@ including isolation and subsequent healthy processing.
 | ID  | Scenario                            | Status  |
 | --- | ----------------------------------- | ------- |
 | A20 | Real-time processing notifications  | PASS    |
-| A21 | Streaming interruption and recovery | PLANNED |
+| A21 | Streaming interruption and recovery | PASS    |
 | A22 | Streaming authorization             | PLANNED |
 | A23 | Multiple API instances              | PLANNED |
 

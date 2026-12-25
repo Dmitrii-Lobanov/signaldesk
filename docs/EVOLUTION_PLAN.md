@@ -263,8 +263,8 @@ fallback during streaming failures.
 - [x] Expose an authenticated, workspace-scoped SSE endpoint.
 - [x] Enforce workspace authorization and session expiration.
 - [x] Implement browser EventSource integration.
-- [ ] Reconcile processing state after connection and reconnection.
-- [ ] Implement automatic polling fallback during streaming failures.
+- [x] Reconcile processing state after connection and reconnection.
+- [x] Implement automatic polling fallback during streaming failures.
 - [ ] Support connection cleanup and graceful shutdown.
 - [ ] Configure and verify reverse-proxy streaming behavior.
 - [ ] Test disconnected clients and multiple API instances.
