@@ -165,6 +165,9 @@ export function ProcessingPanel({
 
   const [isRefreshing, startTransition] = useTransition();
   const [refreshFailed, setRefreshFailed] = useState(false);
+  const [authorizationFailure, setAuthorizationFailure] = useState<
+    "unauthenticated" | "forbidden" | null
+  >(null);
 
   if (initialProcessing !== previousProcessing) {
     setPreviousProcessing(initialProcessing);
@@ -174,7 +177,8 @@ export function ProcessingPanel({
 
   const pollingEnabled = shouldPoll(processing);
 
-  const subscriptionEnabled = streamingEnabled || pollingEnabled;
+  const subscriptionEnabled =
+    authorizationFailure === null && (streamingEnabled || pollingEnabled);
 
   const automaticRefreshEnabled =
     pollingEnabled ||
@@ -224,6 +228,7 @@ export function ProcessingPanel({
     let streamOpenedAt: number | undefined;
 
     let statusRetryRequired = false;
+    let idleDisconnectChecked = false;
 
     let scheduledRefreshAt: number | undefined;
 
@@ -312,6 +317,24 @@ export function ProcessingPanel({
       }, delay);
     }
 
+    function stopForAuthorizationFailure(
+      reason: "unauthenticated" | "forbidden",
+    ) {
+      disposed = true;
+      pending = false;
+      statusRetryRequired = false;
+
+      scheduleRefreshRef.current = null;
+
+      clearTimer();
+      clearReconnectTimer();
+      closeStream();
+
+      setStreamConnected(false);
+      setRefreshFailed(false);
+      setAuthorizationFailure(reason);
+    }
+
     async function reconcile() {
       if (disposed || document.hidden) return;
 
@@ -325,14 +348,21 @@ export function ProcessingPanel({
       inFlight = true;
 
       try {
-        const latest = await fetchProcessingStatus(feedbackId);
+        const result = await fetchProcessingStatus(feedbackId);
 
-        if (disposed || document.hidden) return;
+        if (disposed) return;
 
-        if (latest) {
+        if (result.kind === "unauthenticated" || result.kind === "forbidden") {
+          stopForAuthorizationFailure(result.kind);
+          return;
+        }
+
+        if (document.hidden) return;
+
+        if (result.kind === "success") {
           statusRetryRequired = false;
 
-          applyProcessingStatus(latest);
+          applyProcessingStatus(result.processing);
         } else {
           statusRetryRequired = true;
 
@@ -393,6 +423,7 @@ export function ProcessingPanel({
           if (disposed || source !== stream) return;
 
           connected = true;
+          idleDisconnectChecked = false;
 
           streamOpenedAt = performance.now();
 
@@ -422,7 +453,14 @@ export function ProcessingPanel({
 
           setStreamConnected(false);
 
-          schedulePolling();
+          if (!needsAutomaticRefresh() && !idleDisconnectChecked) {
+            idleDisconnectChecked = true;
+
+            void reconcile();
+          } else {
+            schedulePolling();
+          }
+
           scheduleReconnect();
         };
 
@@ -495,6 +533,23 @@ export function ProcessingPanel({
       router.refresh();
     });
   }
+
+  if (authorizationFailure !== null) {
+    return (
+      <section aria-labelledby="processing-heading">
+        <div className={styles.processingHeader}>
+          <h2 id="processing-heading">Background processing</h2>
+        </div>
+
+        <p role="alert" className={styles.processingAutoRefresh}>
+          {authorizationFailure === "unauthenticated"
+            ? "Your session has expired. Sign in again to resume processing updates."
+            : "You no longer have access to this workspace. Processing updates have stopped."}
+        </p>
+      </section>
+    );
+  }
+
   return (
     <section aria-labelledby="processing-heading" aria-busy={isRefreshing}>
       <div className={styles.processingHeader}>

@@ -468,18 +468,26 @@ export async function replayFeedbackProcessing(
   }
 }
 
+export type ProcessingStatusResult =
+  | { kind: "success"; processing: ProcessingStatus }
+  | { kind: "unauthenticated" }
+  | { kind: "forbidden" }
+  | { kind: "unavailable" };
+
 export async function fetchProcessingStatus(
   feedbackId: string,
-): Promise<ProcessingStatus | null> {
+): Promise<ProcessingStatusResult> {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
   if (typeof feedbackId !== "string" || !uuid.test(feedbackId)) {
-    return null;
+    return { kind: "unavailable" };
   }
 
   const cookie = (await headers()).get("cookie");
 
-  if (!cookie) return null;
+  if (!cookie) {
+    return { kind: "unauthenticated" };
+  }
 
   try {
     const apiBaseUrl = process.env.API_BASE_URL ?? "http://localhost:3001";
@@ -495,10 +503,23 @@ export async function fetchProcessingStatus(
       },
     );
 
-    if (!response.ok) return null;
+    if (response.status === 401) {
+      return { kind: "unauthenticated" };
+    }
 
-    return (await response.json()) as ProcessingStatus;
+    if (response.status === 403) {
+      return { kind: "forbidden" };
+    }
+
+    if (!response.ok) {
+      return { kind: "unavailable" };
+    }
+
+    return {
+      kind: "success",
+      processing: (await response.json()) as ProcessingStatus,
+    };
   } catch {
-    return null;
+    return { kind: "unavailable" };
   }
 }

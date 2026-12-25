@@ -16,6 +16,25 @@ const verifyStreamFallback = process.env.PROCESSING_SSE_FALLBACK === "1";
 
 const verifyStreamReconnect = process.env.PROCESSING_SSE_RECONNECT === "1";
 
+const verifyAuthorizationLoss = process.env.PROCESSING_SSE_AUTH_LOSS ?? "";
+
+if (!["", "expired", "revoked"].includes(verifyAuthorizationLoss)) {
+  throw new Error("PROCESSING_SSE_AUTH_LOSS must be expired or revoked.");
+}
+
+if (
+  verifyAuthorizationLoss &&
+  (!verifyStreaming ||
+    verifyStreamRecovery ||
+    verifyStreamFallback ||
+    verifyStreamReconnect ||
+    measurePollingBaseline)
+) {
+  throw new Error(
+    "Authorization loss verification requires SSE and must run separately.",
+  );
+}
+
 if (verifyStreamReconnect && !verifyStreaming) {
   throw new Error(
     "Reconnection verification requires PROCESSING_SSE_ENABLED=true.",
@@ -895,7 +914,11 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
   browser,
 }) => {
   test.setTimeout(
-    verifyStreamRecovery ? 240_000 : measurePollingBaseline ? 180_000 : 120_000,
+    verifyStreamRecovery
+      ? 240_000
+      : measurePollingBaseline || verifyAuthorizationLoss
+        ? 180_000
+        : 120_000,
   );
 
   await page.goto("/sign-in");
@@ -1412,6 +1435,203 @@ test("editor creates and edits feedback; history names the actor; stale edit is 
             streamResponses,
           }),
       );
+
+      // A22.4 — production browser authorization loss.
+      if (verifyAuthorizationLoss) {
+        console.log(
+          `[A22.4] Starting authorization loss verification: ${verifyAuthorizationLoss}`,
+        );
+
+        const streamPath = "/api/processing/events";
+
+        let subscriptionAttempts = 0;
+        let revokedRole;
+
+        function observeSubscription(request) {
+          const url = new URL(request.url());
+
+          if (request.method() === "GET" && url.pathname === streamPath) {
+            subscriptionAttempts += 1;
+          }
+        }
+
+        page.on("request", observeSubscription);
+
+        try {
+          await expect(
+            processingPanel.getByText("Pending", { exact: true }),
+          ).toBeVisible();
+
+          await expect(
+            processingPanel.getByText("Live processing updates connected."),
+          ).toBeVisible();
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          const requestsBeforeLoss = statusRequests;
+
+          if (verifyAuthorizationLoss === "expired") {
+            const sessions = await pool.query(
+              `SELECT id
+         FROM "session"
+         WHERE "userId" = $1
+           AND "expiresAt" > clock_timestamp()`,
+              [editorUserId],
+            );
+
+            expect(sessions.rowCount).toBe(1);
+
+            const expiration = await pool.query(
+              `UPDATE "session"
+         SET "expiresAt" = clock_timestamp() - interval '1 minute'
+         WHERE id = $1
+           AND "userId" = $2
+         RETURNING id`,
+              [sessions.rows[0].id, editorUserId],
+            );
+
+            expect(expiration.rowCount).toBe(1);
+
+            console.log("[A22.4] Test editor session expired");
+          } else {
+            const revocation = await pool.query(
+              `DELETE FROM workspace_memberships
+         WHERE workspace_id = $1
+           AND user_id = $2
+         RETURNING role`,
+              [workspaceId, editorUserId],
+            );
+
+            revokedRole = revocation.rows[0]?.role;
+
+            expect(revocation.rowCount).toBe(1);
+            expect(revokedRole).toBe("editor");
+
+            console.log("[A22.4] Test editor membership revoked");
+          }
+
+          const lossStartedAt = performance.now();
+
+          // Trigger authorization revalidation on the active stream.
+          await publishProcessingNotification(workspaceId, createdFeedbackId);
+
+          const expectedMessage =
+            verifyAuthorizationLoss === "expired"
+              ? "Your session has expired. Sign in again to resume processing updates."
+              : "You no longer have access to this workspace. Processing updates have stopped.";
+
+          const authorizationAlert = processingPanel.getByRole("alert");
+
+          await expect(authorizationAlert).toHaveText(expectedMessage, {
+            timeout: 30000,
+          });
+
+          const detectionDelayMs = performance.now() - lossStartedAt;
+
+          expect(statusRequests).toBeGreaterThan(requestsBeforeLoss);
+
+          console.log(
+            "[A22.4] Authorization loss detected " +
+              JSON.stringify({
+                mode: verifyAuthorizationLoss,
+                detectionDelayMs: Math.round(detectionDelayMs),
+                subscriptionAttempts,
+                statusRequests,
+              }),
+          );
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          await expect(
+            processingPanel.getByRole("button", {
+              name: "Refresh status",
+            }),
+          ).toHaveCount(0);
+
+          await expect(
+            processingPanel.getByRole("button", {
+              name: "Retry processing",
+            }),
+          ).toHaveCount(0);
+
+          // Record request counts after authorization loss is confirmed.
+          const requestsAfterLoss = statusRequests;
+          const subscriptionsAfterLoss = subscriptionAttempts;
+
+          // Observe more than two ordinary polling intervals.
+          await page.waitForTimeout(11000);
+
+          expect(statusRequests).toBe(requestsAfterLoss);
+          expect(subscriptionAttempts).toBe(subscriptionsAfterLoss);
+
+          console.log("[A22.4] Automatic retries stopped");
+
+          // Simulate switching away from the browser tab.
+          await page.evaluate(() => {
+            Object.defineProperty(document, "hidden", {
+              configurable: true,
+              value: true,
+            });
+
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+
+          await page.waitForTimeout(1000);
+
+          // Simulate returning to the browser tab.
+          await page.evaluate(() => {
+            Reflect.deleteProperty(document, "hidden");
+
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+
+          // Exceed the maximum SSE reconnection delay.
+          await page.waitForTimeout(32000);
+
+          expect(statusRequests).toBe(requestsAfterLoss);
+          expect(subscriptionAttempts).toBe(subscriptionsAfterLoss);
+
+          await expect(authorizationAlert).toHaveText(expectedMessage);
+
+          await expect(processingEditor).toHaveValue(processingDraft);
+
+          console.log(
+            "[PASS A22.4] Production authorization loss verified " +
+              JSON.stringify({
+                runId,
+                mode: verifyAuthorizationLoss,
+                detectionDelayMs: Math.round(detectionDelayMs),
+                additionalStatusRequests: statusRequests - requestsAfterLoss,
+                additionalSubscriptions:
+                  subscriptionAttempts - subscriptionsAfterLoss,
+                visibilityRecoveryBlocked: true,
+                draftPreserved: true,
+                authorizationMessageVisible: true,
+              }),
+          );
+        } finally {
+          page.off("request", observeSubscription);
+
+          if (revokedRole) {
+            const restoration = await pool.query(
+              `INSERT INTO workspace_memberships (
+           workspace_id,
+           user_id,
+           role
+         )
+         VALUES ($1, $2, $3)
+         RETURNING role`,
+              [workspaceId, editorUserId, revokedRole],
+            );
+
+            expect(restoration.rowCount).toBe(1);
+
+            console.log("[A22.4] Test editor membership restored");
+          }
+        }
+
+        return;
+      }
 
       // A21.1 — periodic reconciliation and failed status retrieval.
       if (verifyStreamRecovery) {
