@@ -1011,6 +1011,284 @@ describe('Processing SSE endpoint (e2e)', () => {
     }
   }, 90000);
 
+  it('A23.3 — recovers missed processing state through another API instance', async () => {
+    const instances: Awaited<ReturnType<typeof startApiProcess>>[] = [];
+
+    const connections: Awaited<ReturnType<typeof connectStream>>[] = [];
+
+    async function createProcessingJob() {
+      const feedbackId = randomUUID();
+      const jobId = randomUUID();
+
+      await fixture.database.transaction(async (manager) => {
+        await manager.query(
+          `INSERT INTO feedback (
+           id,
+           workspace_id,
+           content
+         )
+         VALUES ($1, $2, $3)`,
+          [feedbackId, fixture.workspaceId, 'Cross instance test'],
+        );
+
+        await manager.query(
+          `INSERT INTO feedback_processing_jobs (
+           id,
+           workspace_id,
+           feedback_id,
+           content_revision,
+           processor_version
+         )
+         VALUES ($1, $2, $3, 1, $4)`,
+          [jobId, fixture.workspaceId, feedbackId, 'feedback-normalization-v1'],
+        );
+      });
+
+      return { feedbackId, jobId };
+    }
+
+    async function expectNotification(
+      stream: Awaited<ReturnType<typeof connectStream>>,
+      feedbackId: string,
+    ) {
+      expect(await stream.nextFrame()).toEqual({
+        event: 'processing.changed',
+        data: {
+          schemaVersion: 1,
+          feedbackId,
+        },
+      });
+    }
+
+    async function expectReconciliation(
+      stream: Awaited<ReturnType<typeof connectStream>>,
+    ) {
+      expect(await stream.nextFrame()).toEqual({
+        event: 'processing.reconcile',
+        data: {
+          schemaVersion: 1,
+        },
+      });
+    }
+
+    async function readProcessingStatus(
+      apiUrl: string,
+      feedbackId: string,
+      cookie: string,
+    ) {
+      const statusPath =
+        `/workspaces/${fixture.workspaceId}` +
+        `/feedback/${feedbackId}/processing`;
+
+      const response = await fetch(apiUrl + statusPath, {
+        headers: {
+          Cookie: cookie,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+
+      expect(response.status).toBe(200);
+
+      return response.json() as Promise<unknown>;
+    }
+
+    try {
+      // Phase 1 — establish independent API instances.
+      const instanceA = await startApiProcess();
+
+      instances.push(instanceA);
+
+      const instanceB = await startApiProcess();
+
+      instances.push(instanceB);
+
+      expect(instanceA.child.pid).toBeDefined();
+      expect(instanceB.child.pid).toBeDefined();
+
+      expect(instanceA.child.pid).not.toBe(instanceB.child.pid);
+
+      const survivingPid = instanceB.child.pid;
+
+      console.log(
+        '[A23.3] Independent API instances established ' +
+          JSON.stringify({
+            originalPid: instanceA.child.pid,
+            survivingPid,
+          }),
+      );
+
+      // Phase 2 — connect the editor and viewer separately.
+      const editorStream = await connectStream(
+        instanceA.apiUrl + path,
+        fixture.editorCookie,
+      );
+
+      connections.push(editorStream);
+
+      const viewerStream = await connectStream(
+        instanceB.apiUrl + path,
+        fixture.viewerCookie,
+      );
+
+      connections.push(viewerStream);
+
+      await Promise.all([
+        expectReconciliation(editorStream),
+        expectReconciliation(viewerStream),
+      ]);
+
+      // Establish the original pending processing state.
+      const { feedbackId, jobId } = await createProcessingJob();
+
+      await Promise.all([
+        expectNotification(editorStream, feedbackId),
+        expectNotification(viewerStream, feedbackId),
+      ]);
+
+      const originalStatus = await readProcessingStatus(
+        instanceA.apiUrl,
+        feedbackId,
+        fixture.editorCookie,
+      );
+
+      expect(originalStatus).toMatchObject({
+        feedbackId,
+        contentRevision: 1,
+        status: 'pending',
+      });
+
+      console.log('[A23.3] Original editor observed pending status');
+
+      // Phase 3 — disconnect the editor by terminating instance A.
+      const [closedFrame] = await Promise.all([
+        editorStream.nextFrame(),
+        instanceA.stop(),
+      ]);
+
+      expect(closedFrame).toBeNull();
+
+      const terminated = await instanceA.exited;
+
+      expect(
+        (terminated.code === 0 && terminated.signal === null) ||
+          (terminated.code === null && terminated.signal === 'SIGTERM'),
+      ).toBe(true);
+
+      console.log('[A23.3] Original API terminated and editor disconnected');
+
+      // Phase 4 — complete processing while the editor is disconnected.
+      await fixture.database.transaction(async (manager) => {
+        const completed = await manager.query(
+          `UPDATE feedback_processing_jobs
+         SET status = 'completed',
+             result = $2::jsonb
+         WHERE id = $1
+           AND status = 'pending'
+         RETURNING id`,
+          [
+            jobId,
+            JSON.stringify({
+              processorVersion: 'feedback-normalization-v1',
+              wordCount: 3,
+              characterCount: 19,
+            }),
+          ],
+        );
+
+        expect(completed[1]).toBe(1);
+      });
+
+      // The surviving viewer provides evidence that the completion
+      // notification was delivered before the editor reconnected.
+      await expectNotification(viewerStream, feedbackId);
+
+      console.log(
+        '[A23.3] Completion committed and observed by surviving viewer',
+      );
+
+      const completedStatus = {
+        feedbackId,
+        contentRevision: 1,
+        status: 'completed',
+        wordCount: 3,
+        characterCount: 19,
+      };
+
+      const viewerStatus = await readProcessingStatus(
+        instanceB.apiUrl,
+        feedbackId,
+        fixture.viewerCookie,
+      );
+
+      expect(viewerStatus).toMatchObject(completedStatus);
+
+      // Phase 5 — reconnect the same editor through instance B.
+      const recoveryStartedAt = performance.now();
+
+      const recoveredEditorStream = await connectStream(
+        instanceB.apiUrl + path,
+        fixture.editorCookie,
+      );
+
+      connections.push(recoveredEditorStream);
+
+      await expectReconciliation(recoveredEditorStream);
+
+      // Recover authoritative state after reconciliation.
+      const recoveredStatus = await readProcessingStatus(
+        instanceB.apiUrl,
+        feedbackId,
+        fixture.editorCookie,
+      );
+
+      expect(recoveredStatus).toMatchObject(completedStatus);
+
+      const recoveryDurationMs = performance.now() - recoveryStartedAt;
+
+      console.log(
+        '[A23.3] Missed processing state recovered ' +
+          JSON.stringify({
+            feedbackId,
+            recoveryDurationMs: Math.round(recoveryDurationMs),
+          }),
+      );
+
+      // Phase 6 — prove that both connections remain operational.
+      const subsequentJob = await createProcessingJob();
+
+      await Promise.all([
+        expectNotification(recoveredEditorStream, subsequentJob.feedbackId),
+        expectNotification(viewerStream, subsequentJob.feedbackId),
+      ]);
+
+      expect(instanceB.child.pid).toBe(survivingPid);
+      expect(instanceB.child.exitCode).toBeNull();
+      expect(instanceB.child.signalCode).toBeNull();
+
+      console.log(
+        '[PASS A23.3] Cross-instance reconciliation verified ' +
+          JSON.stringify({
+            feedbackId,
+            originalPid: instanceA.child.pid,
+            survivingPid,
+            originalStatus: 'pending',
+            recoveredStatus: 'completed',
+            recoveryDurationMs: Math.round(recoveryDurationMs),
+            sameEditorSession: true,
+            missedCompletionRecovered: true,
+            subsequentDeliveryVerified: true,
+            survivingStreamPreserved: true,
+          }),
+      );
+    } finally {
+      for (const connection of connections) {
+        connection.close();
+      }
+
+      await Promise.all(instances.map((instance) => instance.stop()));
+    }
+  }, 90000);
+
   it('gracefully closes active SSE streams when the API receives SIGTERM', async () => {
     const instance = await startApiProcess();
 
