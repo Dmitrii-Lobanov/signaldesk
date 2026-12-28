@@ -64,6 +64,123 @@ async function findAvailablePort(): Promise<number> {
   return address.port;
 }
 
+async function startApiProcess() {
+  const port = await findAvailablePort();
+
+  const apiUrl = `http://127.0.0.1:${port}`;
+
+  const entryPoint = resolve(process.cwd(), 'dist/main.js');
+
+  const child = spawn(process.execPath, [entryPoint], {
+    env: {
+      ...process.env,
+      PORT: String(port),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let output = '';
+  let startupError: Error | undefined;
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    output += chunk.toString();
+  });
+
+  child.stderr.on('data', (chunk: Buffer) => {
+    output += chunk.toString();
+  });
+
+  child.once('error', (error) => {
+    startupError = error;
+  });
+
+  const exited = new Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>((resolve) => {
+    child.once('exit', (code, signal) => {
+      resolve({ code, signal });
+    });
+  });
+
+  async function stop() {
+    if (
+      child.pid === undefined ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      return;
+    }
+
+    child.kill('SIGTERM');
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 10000);
+      });
+
+      const stopped = await Promise.race([exited.then(() => true), timeout]);
+
+      if (!stopped) {
+        child.kill('SIGKILL');
+
+        await exited;
+
+        throw new Error(`API process ${child.pid} required forced termination`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  try {
+    const startupDeadline = Date.now() + 15000;
+
+    while (Date.now() < startupDeadline) {
+      if (startupError) {
+        throw startupError;
+      }
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`API exited during startup:\n${output}`);
+      }
+
+      try {
+        const response = await fetch(`${apiUrl}/`, {
+          signal: AbortSignal.timeout(1000),
+        });
+
+        await response.body?.cancel();
+
+        if (
+          response.ok &&
+          output.includes('Processing notification listener connected.')
+        ) {
+          return {
+            apiUrl,
+            child,
+            exited,
+            stop,
+            getOutput: () => output,
+          };
+        }
+      } catch {
+        // The API may still be starting.
+      }
+
+      await sleep(100);
+    }
+
+    throw new Error(`API startup timed out:\n${output}`);
+  } catch (error) {
+    await stop();
+
+    throw error;
+  }
+}
+
 async function connectStream(url: string, cookie: string) {
   const controller = new AbortController();
 
@@ -489,87 +606,190 @@ describe('Processing SSE endpoint (e2e)', () => {
     expect(streams.getConnectionCount()).toBe(0);
   }, 30000);
 
-  it('gracefully closes active SSE streams when the API receives SIGTERM', async () => {
-    const port = await findAvailablePort();
-
-    const apiUrl = `http://127.0.0.1:${port}`;
-
-    const entryPoint = resolve(process.cwd(), 'dist/main.js');
+  it('A23.1 — delivers committed processing notifications across independent API instances', async () => {
+    const instances: Awaited<ReturnType<typeof startApiProcess>>[] = [];
 
     const connections: Awaited<ReturnType<typeof connectStream>>[] = [];
 
-    const child = spawn(process.execPath, [entryPoint], {
-      env: {
-        ...process.env,
-        PORT: String(port),
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let output = '';
-    let startupError: Error | undefined;
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    child.stderr.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-
-    child.once('error', (error) => {
-      startupError = error;
-    });
-
-    const exited = new Promise<{
-      code: number | null;
-      signal: NodeJS.Signals | null;
-    }>((resolve) => {
-      child.once('exit', (code, signal) => {
-        resolve({ code, signal });
-      });
-    });
+    const feedbackId = randomUUID();
+    const jobId = randomUUID();
 
     try {
-      // Wait for the real API and PostgreSQL listener.
-      const startupDeadline = Date.now() + 15000;
+      // Start two independent API processes.
+      const instanceA = await startApiProcess();
 
-      let ready = false;
+      instances.push(instanceA);
 
-      while (Date.now() < startupDeadline) {
-        if (startupError) {
-          throw startupError;
-        }
+      const instanceB = await startApiProcess();
 
-        if (child.exitCode !== null || child.signalCode !== null) {
-          throw new Error(`API exited during startup:\n${output}`);
-        }
+      instances.push(instanceB);
 
-        try {
-          const response = await fetch(`${apiUrl}/`, {
-            signal: AbortSignal.timeout(1000),
-          });
+      expect(instanceA.child.pid).toBeDefined();
+      expect(instanceB.child.pid).toBeDefined();
 
-          await response.body?.cancel();
+      expect(instanceA.child.pid).not.toBe(instanceB.child.pid);
+      expect(instanceA.apiUrl).not.toBe(instanceB.apiUrl);
 
-          if (
-            response.ok &&
-            output.includes('Processing notification listener connected.')
-          ) {
-            ready = true;
-            break;
-          }
-        } catch {
-          // The API may still be starting.
-        }
+      console.log(
+        '[A23.1] Independent API instances established ' +
+          JSON.stringify({
+            instanceA: {
+              pid: instanceA.child.pid,
+              url: instanceA.apiUrl,
+            },
+            instanceB: {
+              pid: instanceB.child.pid,
+              url: instanceB.apiUrl,
+            },
+          }),
+      );
 
-        await sleep(100);
+      // Connect an editor to instance A.
+      const streamA = await connectStream(
+        instanceA.apiUrl + path,
+        fixture.editorCookie,
+      );
+
+      connections.push(streamA);
+
+      // Connect a viewer to instance B.
+      const streamB = await connectStream(
+        instanceB.apiUrl + path,
+        fixture.viewerCookie,
+      );
+
+      connections.push(streamB);
+
+      // Both instances must independently establish subscriptions.
+      for (const stream of connections) {
+        expect(await stream.nextFrame()).toEqual({
+          event: 'processing.reconcile',
+          data: {
+            schemaVersion: 1,
+          },
+        });
       }
 
-      if (!ready) {
-        throw new Error(`API startup timed out:\n${output}`);
+      console.log('[A23.1] Both authenticated streams established');
+
+      // Create a real feedback record in the isolated workspace.
+      await fixture.database.query(
+        `INSERT INTO feedback (
+         id,
+         workspace_id,
+         content
+       )
+       VALUES ($1, $2, $3)`,
+        [
+          feedbackId,
+          fixture.workspaceId,
+          `A23.1 multi-instance feedback ${feedbackId}`,
+        ],
+      );
+
+      // Commit a real processing job.
+      // The existing PostgreSQL trigger publishes the notification.
+      await fixture.database.transaction(async (manager) => {
+        await manager.query(
+          `INSERT INTO feedback_processing_jobs (
+           id,
+           workspace_id,
+           feedback_id,
+           content_revision,
+           processor_version
+         )
+         VALUES ($1, $2, $3, 1, $4)`,
+          [jobId, fixture.workspaceId, feedbackId, 'feedback-normalization-v1'],
+        );
+      });
+
+      const committedAt = performance.now();
+
+      console.log('[A23.1] Processing job committed');
+
+      // Read the independently delivered notifications.
+      const [frameA, frameB] = await Promise.all([
+        streamA.nextFrame(),
+        streamB.nextFrame(),
+      ]);
+
+      const deliveryObservationMs = performance.now() - committedAt;
+
+      const expectedFrame = {
+        event: 'processing.changed',
+        data: {
+          schemaVersion: 1,
+          feedbackId,
+        },
+      };
+
+      expect(frameA).toEqual(expectedFrame);
+      expect(frameB).toEqual(expectedFrame);
+
+      console.log('[A23.1] Both instances delivered the notification');
+
+      // Both APIs must expose the same authoritative processing state.
+      const statusPath =
+        `/workspaces/${fixture.workspaceId}` +
+        `/feedback/${feedbackId}/processing`;
+
+      const [responseA, responseB] = await Promise.all([
+        fetch(instanceA.apiUrl + statusPath, {
+          headers: {
+            Cookie: fixture.editorCookie,
+          },
+          signal: AbortSignal.timeout(5000),
+        }),
+        fetch(instanceB.apiUrl + statusPath, {
+          headers: {
+            Cookie: fixture.viewerCookie,
+          },
+          signal: AbortSignal.timeout(5000),
+        }),
+      ]);
+
+      expect(responseA.status).toBe(200);
+      expect(responseB.status).toBe(200);
+
+      const expectedStatus = {
+        feedbackId,
+        contentRevision: 1,
+        status: 'pending',
+      };
+
+      expect(await responseA.json()).toMatchObject(expectedStatus);
+
+      expect(await responseB.json()).toMatchObject(expectedStatus);
+
+      console.log(
+        '[PASS A23.1] Multi-instance notification delivery verified ' +
+          JSON.stringify({
+            feedbackId,
+            jobId,
+            independentProcesses: true,
+            authenticatedStreams: connections.length,
+            notificationsReceived: 2,
+            authoritativeStatus: 'pending',
+            deliveryObservationMs: Math.round(deliveryObservationMs),
+          }),
+      );
+    } finally {
+      for (const connection of connections) {
+        connection.close();
       }
 
+      await Promise.all(instances.map((instance) => instance.stop()));
+    }
+  }, 75000);
+
+  it('gracefully closes active SSE streams when the API receives SIGTERM', async () => {
+    const instance = await startApiProcess();
+
+    const { apiUrl, child, exited } = instance;
+
+    const connections: Awaited<ReturnType<typeof connectStream>>[] = [];
+
+    try {
       console.log('[4.1.7.3] API process and notification listener ready');
 
       // Establish authenticated SSE connections.
@@ -629,7 +849,11 @@ describe('Processing SSE endpoint (e2e)', () => {
       try {
         const timeout = new Promise<never>((_, reject) => {
           shutdownTimer = setTimeout(() => {
-            reject(new Error(`API shutdown exceeded 10 seconds:\n${output}`));
+            reject(
+              new Error(
+                `API shutdown exceeded 10 seconds:\n${instance.getOutput()}`,
+              ),
+            );
           }, 10000);
         });
 
@@ -668,16 +892,7 @@ describe('Processing SSE endpoint (e2e)', () => {
         connection.close();
       }
 
-      // Only force termination if this test's child process is still alive.
-      if (
-        child.pid !== undefined &&
-        child.exitCode === null &&
-        child.signalCode === null
-      ) {
-        child.kill('SIGKILL');
-
-        await exited;
-      }
+      await instance.stop();
     }
   }, 45000);
 
