@@ -46,6 +46,7 @@ services:
     environment:
       API_BASE_URL: http://api:3001
       AI_SUGGESTIONS_ENABLED: "true"
+      PROCESSING_SSE_ENABLED: "${PROCESSING_SSE_ENABLED:-false}"
       PORT: "3000"
     ports:
       - "127.0.0.1:3300:3000"
