@@ -271,12 +271,12 @@ including isolation and subsequent healthy processing.
 
 ### Epic 4.1 acceptance scope
 
-| ID  | Scenario                            | Status  |
-| --- | ----------------------------------- | ------- |
-| A20 | Real-time processing notifications  | PASS    |
-| A21 | Streaming interruption and recovery | PASS    |
-| A22 | Streaming authorization             | PASS    |
-| A23 | Multiple API instances              | PLANNED |
+| ID  | Scenario                            | Status |
+| --- | ----------------------------------- | ------ |
+| A20 | Real-time processing notifications  | PASS   |
+| A21 | Streaming interruption and recovery | PASS   |
+| A22 | Streaming authorization             | PASS   |
+| A23 | Multiple API instances              | PASS   |
 
 Epic 4.1 scenarios do not form part of the Epic 4 implementation
 completion criteria.
@@ -736,9 +736,10 @@ in [Feedback processing](../FEEDBACK_PROCESSING.md#epic-417--connection-lifecycl
 
 ### Verification boundaries
 
-Deployment reverse-proxy behavior, multi-instance delivery
-and resource consumption under representative concurrency
-require separate verification.
+Multi-instance delivery and recovery are verified in A23.
+
+Deployment reverse-proxy behavior and resource consumption
+under representative concurrency require separate verification.
 
 ## A23 — Multiple API instances
 
@@ -752,6 +753,139 @@ Scope: Epic 4.1.
 
 Pass: notification delivery and reconciliation work across API
 instances without requiring sticky sessions.
+
+### Verification evidence — PASS
+
+Verified on 2026-12-28 using independent compiled NestJS API
+processes connected to the same isolated PostgreSQL database.
+
+Each API process used its own HTTP port, PostgreSQL notification
+listener, connection registry and in-memory subscriptions.
+
+Authenticated editor and viewer sessions were created using
+synthetic test accounts.
+
+### A23.1 — Independent notification delivery
+
+Two independent API processes established authenticated SSE
+subscriptions for the same workspace.
+
+A processing job was inserted through a committed PostgreSQL
+transaction. The existing database notification trigger
+published the processing change.
+
+Both instances delivered the expected notification and returned
+the same authoritative pending processing state.
+
+| Acceptance criterion                             | Result |
+| ------------------------------------------------ | ------ |
+| Independent API process identifiers              | PASS   |
+| Independent HTTP ports                           | PASS   |
+| Authenticated subscriptions                      | PASS   |
+| Initial reconciliation on both instances         | PASS   |
+| Committed notification delivered to both clients | PASS   |
+| Consistent processing status through both APIs   | PASS   |
+
+Implementation commit: `e279e8a`.
+
+### A23.2 — API instance replacement
+
+Two API instances received an initial processing notification.
+
+Instance A was terminated using SIGTERM while instance B
+retained its original authenticated SSE connection.
+
+A second processing job was committed during the outage.
+Instance B continued delivering notifications.
+
+A replacement API process established a new PostgreSQL listener
+and accepted an authenticated subscription.
+
+A subsequent processing job was delivered through both the
+surviving and replacement instances.
+
+| Measurement                    | Acceptance run | Regression run |
+| ------------------------------ | -------------: | -------------: |
+| Original instance shutdown     |          13 ms |          15 ms |
+| Replacement readiness          |         671 ms |         532 ms |
+| Notifications before restart   |              2 |              2 |
+| Notifications during restart   |              1 |              1 |
+| Notifications after restart    |              2 |              2 |
+| Surviving stream notifications |              3 |              3 |
+
+The surviving client retained its original connection throughout
+the verification.
+
+Implementation commit: `b93774f`.
+
+### A23.3 — Cross-instance reconciliation
+
+An authenticated editor connected to instance A and observed
+a pending processing job.
+
+An authenticated viewer connected to instance B.
+
+Instance A was terminated. Processing completion was committed
+while the editor was disconnected.
+
+The viewer received the completion notification before the
+editor reconnected, establishing that the editor missed the
+original completion event.
+
+The editor subsequently connected to instance B using the same
+authentication cookie, received initial reconciliation and
+retrieved the completed processing result.
+
+Both clients received a subsequent processing notification.
+
+| Measurement                                      | Result    |
+| ------------------------------------------------ | --------- |
+| Original editor status                           | pending   |
+| Recovered editor status                          | completed |
+| Recovered word count                             | 3         |
+| Recovered character count                        | 19        |
+| Existing authentication session reused           | PASS      |
+| Completion recovered without notification replay | PASS      |
+| Subsequent delivery to both subscribers          | PASS      |
+| Original surviving connection preserved          | PASS      |
+
+| Recovery measurement    | Duration |
+| ----------------------- | -------: |
+| Isolated verification   |    10 ms |
+| Consolidated acceptance |    10 ms |
+| Final regression        |     9 ms |
+
+Recovery duration includes SSE connection establishment,
+initial reconciliation and authoritative status retrieval.
+
+### Consolidated regression
+
+| Test suite                                     | Passed |
+| ---------------------------------------------- | -----: |
+| PostgreSQL processing notifications            |      6 |
+| PostgreSQL notification listener               |      6 |
+| SSE endpoint, lifecycle and multiple instances |     16 |
+| Total                                          |     28 |
+
+All three A23 acceptance scenarios passed independently
+within the consolidated acceptance run.
+
+The complete regression passed all 28 tests in 19.06 seconds.
+
+### Verification boundaries
+
+The scenarios exercised independent local API processes
+sharing PostgreSQL and authentication configuration.
+
+Processing transitions were introduced through controlled
+database transactions.
+
+Cross-instance reconnection was exercised directly through
+the authenticated API protocol.
+
+Production load-balancer routing, deployment reverse-proxy
+behavior and representative concurrent workloads require
+separate verification.
 
 ## Timing and capacity
 

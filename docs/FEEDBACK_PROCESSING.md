@@ -3393,8 +3393,11 @@ and committed database updates to simulate worker completion.
 
 Measurements represent individual local verification runs.
 
-Infrastructure interruption, reverse-proxy behavior and
-multi-instance delivery require separate verification.
+Connection lifecycle and multi-instance notification delivery
+are covered by the subsequent verification sections.
+
+Deployment reverse-proxy behavior and infrastructure-level
+failure scenarios require separate verification.
 
 ### A22 — Streaming authorization and access revocation
 
@@ -3660,12 +3663,193 @@ They do not establish production shutdown latency under
 representative concurrent workloads or independently measure
 database listener disconnection timing.
 
+### A23 — Multiple API instances
+
+Status: PASS.
+
+SignalDesk supports processing notification delivery across
+independent API instances sharing the same PostgreSQL database
+and authentication configuration.
+
+Each API instance maintains its own PostgreSQL notification
+listener and local collection of authenticated SSE connections.
+
+Processing notifications are distributed through PostgreSQL
+LISTEN/NOTIFY.
+
+#### Multi-instance notification architecture
+
+```mermaid
+flowchart TD
+    Worker[Processing worker]
+    Database[(PostgreSQL)]
+    Notify[Committed processing notification]
+
+    Worker -->|Commit processing state| Database
+    Database --> Notify
+
+    Notify --> ListenerA[API A PostgreSQL listener]
+    Notify --> ListenerB[API B PostgreSQL listener]
+
+    ListenerA --> StreamA[API A SSE service]
+    ListenerB --> StreamB[API B SSE service]
+
+    StreamA -->|Authorized notifications| Editor[Editor client]
+    StreamB -->|Authorized notifications| Viewer[Viewer client]
+
+    Editor -->|Read processing status| APIA[API A]
+    Viewer -->|Read processing status| APIB[API B]
+
+    APIA --> Database
+    APIB --> Database
+```
+
+#### Notification distribution
+
+A committed processing transition invokes the PostgreSQL
+notification trigger.
+
+Every connected API listener receives the notification.
+Each API instance independently evaluates its subscriptions
+and delivers eligible notifications to authorized clients.
+
+The notification payload identifies the affected feedback
+record. Processing results remain available through the
+authenticated processing status endpoint.
+
+API instances do not require a shared in-memory subscriber
+registry.
+
+RabbitMQ remains responsible for durable processing work.
+PostgreSQL notifications provide transient processing state
+change signals.
+
+#### Instance replacement
+
+When an API instance terminates, its active subscriptions
+are closed.
+
+Other API instances continue serving their existing clients
+through their independent PostgreSQL listeners.
+
+A replacement instance establishes its own database listener
+and accepts new authenticated subscriptions.
+
+The surviving instance does not require a restart or subscriber
+registry reconstruction.
+
+#### Cross-instance recovery
+
+PostgreSQL notifications are transient. A disconnected client
+can miss processing changes committed during its absence.
+
+The recovery protocol relies on initial reconciliation and
+authoritative processing state retrieval.
+
+```mermaid
+sequenceDiagram
+    participant Editor
+    participant A as API instance A
+    participant DB as PostgreSQL
+    participant B as API instance B
+    participant Viewer
+
+    Editor->>A: Subscribe using existing session
+    A-->>Editor: processing.reconcile
+    Viewer->>B: Subscribe
+    B-->>Viewer: processing.reconcile
+
+    DB-->>A: Processing job created
+    DB-->>B: Processing job created
+
+    A-->>Editor: processing.changed
+    B-->>Viewer: processing.changed
+
+    Editor->>A: Read processing status
+    A-->>Editor: Pending
+
+    Note over A: SIGTERM
+    A-->>Editor: Stream closes
+
+    Note over DB: Processing completion committed
+    DB-->>B: Completion notification
+    B-->>Viewer: processing.changed
+
+    Editor->>B: Reconnect using original session
+    B-->>Editor: processing.reconcile
+
+    Editor->>B: Read processing status
+    B->>DB: Retrieve authoritative state
+    DB-->>B: Completed result
+    B-->>Editor: Completed
+```
+
+The reconnecting client does not require notification replay
+or access to its original API process.
+
+The same authentication session can be used through another
+healthy instance sharing the authentication configuration.
+
+#### Session affinity
+
+Processing notification recovery does not require sticky
+sessions at the API protocol level.
+
+An authenticated client can establish a replacement SSE
+connection through another healthy API instance and recover
+the latest committed processing state.
+
+Each established SSE connection remains associated with the
+instance serving that HTTP response for its lifetime.
+
+#### Verification results
+
+| Scenario                                  | Result |
+| ----------------------------------------- | ------ |
+| Independent API processes                 | PASS   |
+| Committed notification distribution       | PASS   |
+| Consistent authoritative processing state | PASS   |
+| Graceful instance replacement             | PASS   |
+| Uninterrupted surviving subscription      | PASS   |
+| Replacement listener readiness            | PASS   |
+| Cross-instance authentication continuity  | PASS   |
+| Missed completion recovery                | PASS   |
+| Subsequent notification delivery          | PASS   |
+
+| Local measurement                               | Observed result |
+| ----------------------------------------------- | --------------: |
+| Instance shutdown during acceptance             |           13 ms |
+| Replacement readiness during acceptance         |          671 ms |
+| Cross-instance recovery during acceptance       |           10 ms |
+| Cross-instance recovery during final regression |            9 ms |
+| Combined regression tests passed                |              28 |
+
+Measurements represent individual local integration runs.
+
+#### Scaling considerations
+
+Each additional API instance introduces another dedicated
+PostgreSQL notification listener.
+
+Connection limits are currently enforced independently
+within each API process.
+
+A per-user connection limit applied by one instance does not
+represent a deployment-wide connection limit.
+
+Production capacity planning must account for the number of
+API replicas, database connections, active SSE subscriptions,
+heartbeat authorization queries and notification distribution
+cost.
+
+Detailed verification evidence is recorded in
+[Processing acceptance criteria](operations/PROCESSING_ACCEPTANCE.md#a23--multiple-api-instances).
+
 #### Remaining verification
 
-- A23 — Multiple API instances.
 - Deployment reverse-proxy streaming behavior.
 - Workload and resource consumption measurements.
 - Authorization changes during prolonged idle streaming outages.
-
-Investigate the intermittent Next.js destination stream closure
-message observed during earlier browser verification.
+- Investigation of the intermittent Next.js destination stream
+  closure diagnostic.
+- Final operational limits and deployment documentation.

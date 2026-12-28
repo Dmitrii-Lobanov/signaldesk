@@ -268,7 +268,7 @@ fallback during streaming failures.
 - [x] Support connection cleanup and graceful shutdown.
 - [x] Verify disconnected clients and connection capacity recovery.
 - [ ] Configure and verify reverse-proxy streaming behavior.
-- [ ] Verify processing notification delivery across multiple API instances.
+- [x] Verify processing notification delivery across multiple API instances.
 - [ ] Compare request volume, resource consumption and update latency.
 - [ ] Document operational limits and deployment behavior.
 
