@@ -3480,13 +3480,192 @@ Measurements represent individual local verification runs.
 Detailed acceptance evidence is recorded in
 [Processing acceptance criteria](operations/PROCESSING_ACCEPTANCE.md#a22--streaming-authorization).
 
+### Epic 4.1.7 — Connection lifecycle and graceful shutdown
+
+Status: PASS.
+
+SSE connections are long-lived resources. Each connection owns
+notification subscriptions, reconciliation subscriptions,
+heartbeat scheduling, pending notification state and connection
+accounting.
+
+The API releases these resources when the client disconnects,
+authorization is lost, the response fails or application shutdown
+begins.
+
+#### Connection limits
+
+| Resource                                 | Configured limit |
+| ---------------------------------------- | ---------------: |
+| Concurrent streams per API instance      |              500 |
+| Concurrent streams per user per instance |                5 |
+| Pending feedback identifiers per stream  |              100 |
+| Heartbeat interval                       |       15 seconds |
+
+Connections exceeding the configured capacity receive HTTP 429
+with a Retry-After header.
+
+Slow consumers that exceed the response buffer capacity are
+disconnected to prevent unbounded buffering.
+
+#### Connection cleanup
+
+The streaming service uses an idempotent cleanup function.
+
+Cleanup performs the following operations:
+
+1. Mark the connection as closed.
+2. Cancel heartbeat scheduling.
+3. Unsubscribe from notification and reconciliation observables.
+4. Clear pending notification state.
+5. Remove response event listeners.
+6. Release global and per-user connection capacity.
+7. End the response when it remains writable.
+
+Repeated cleanup calls are safe.
+
+#### Browser and proxy cancellation
+
+The browser connects to the same-origin Next.js processing
+events route.
+
+The route forwards the incoming request cancellation signal
+to the upstream API request and streams the upstream response
+body to the browser.
+
+```mermaid
+sequenceDiagram
+    participant Browser
+    participant Web as Next.js proxy
+    participant API as NestJS API
+
+    Browser->>Web: Open EventSource
+    Web->>API: Open authenticated SSE request
+    API-->>Web: Initial reconciliation
+    Web-->>Browser: Initial reconciliation
+
+    Browser->>Web: Close EventSource or browser tab
+    Web->>API: Cancel upstream request
+    API->>API: Release subscriptions and timers
+    API->>API: Release connection capacity
+
+    Browser->>Web: Open replacement connection
+    Web->>API: Open authenticated SSE request
+    API-->>Browser: Stream available through proxy
+```
+
+#### Graceful process shutdown
+
+NestJS shutdown hooks are enabled during application bootstrap.
+
+When shutdown begins, the streaming service stops accepting
+new subscriptions and closes its active responses.
+
+The PostgreSQL notification listener implements its own
+shutdown hook to stop notification listening and reconnect
+activity.
+
+New subscriptions reaching the stopping streaming service
+receive HTTP 503.
+
+Clients recover through the existing reconnection and
+authoritative state reconciliation mechanisms when service
+becomes available again.
+
+#### 4.1.7.1 — API connection lifecycle verification
+
+Verified against the isolated PostgreSQL integration environment.
+
+| Scenario                                       | Result |
+| ---------------------------------------------- | ------ |
+| Five concurrent subscriptions                  | PASS   |
+| Sixth subscription rejected with HTTP 429      | PASS   |
+| Disconnected client releases capacity          | PASS   |
+| Replacement connection accepted                | PASS   |
+| Notification delivery to all five connections  | PASS   |
+| Twenty consecutive subscription cycles         | PASS   |
+| Registered connections return to zero          | PASS   |
+| Multiple streams close during service shutdown | PASS   |
+| New subscriptions rejected with HTTP 503       | PASS   |
+| Repeated shutdown invocation                   | PASS   |
+
+The streaming endpoint suite passed 12 tests.
+The combined notification, listener and streaming regression
+passed 24 tests at this stage.
+
+#### 4.1.7.2 — Browser and Next.js proxy verification
+
+Verified using Chromium, Playwright, a production Next.js build
+and the NestJS API.
+
+The test established five subscriptions, confirmed connection
+limit enforcement, explicitly disconnected one EventSource
+and established a replacement subscription.
+
+The browser tab was subsequently closed with five active
+subscriptions. A second authenticated tab recovered all five
+connection slots.
+
+Notification delivery was verified before and after capacity
+recovery.
+
+| Run      | Explicit disconnect recovery | Tab closure recovery |
+| -------- | ---------------------------: | -------------------: |
+| Isolated |                        11 ms |                93 ms |
+| Repeat 1 |                        14 ms |                49 ms |
+| Repeat 2 |                         8 ms |                42 ms |
+| Repeat 3 |                        13 ms |                42 ms |
+| Repeat 4 |                        18 ms |                37 ms |
+| Repeat 5 |                         8 ms |                54 ms |
+| Average  |                        12 ms |              52.8 ms |
+
+All six browser lifecycle runs passed.
+
+Measurements include replacement subscription establishment
+and initial reconciliation delivery.
+
+The previously observed Next.js destination stream closure
+diagnostic did not occur during these six dedicated runs.
+Its cause remains under investigation.
+
+#### 4.1.7.3 — Real API process termination
+
+The integration test started a separate compiled NestJS API
+process connected to the isolated test database.
+
+Two editor subscriptions and one viewer subscription were
+established. Each received the initial reconciliation event
+and a subsequent processing notification.
+
+The test sent SIGTERM to the child process and observed
+response stream completion and process termination.
+
+| Measurement                 | Isolated run | Regression run |
+| --------------------------- | -----------: | -------------: |
+| Active SSE streams          |            3 |              3 |
+| Cleanly completed streams   |            3 |              3 |
+| Shutdown duration           |        39 ms |          26 ms |
+| Verification deadline       |    10,000 ms |      10,000 ms |
+| Exit signal                 |      SIGTERM |        SIGTERM |
+| Forced termination required |           No |             No |
+
+The final combined regression passed all 25 tests across
+three integration test files.
+
+The verification confirms clean client-visible stream
+completion and bounded API process termination.
+
+Measurements represent individual local verification runs.
+They do not establish production shutdown latency under
+representative concurrent workloads or independently measure
+database listener disconnection timing.
+
 #### Remaining verification
 
-- Connection cleanup and graceful shutdown.
 - A23 — Multiple API instances.
-- Reverse-proxy streaming behavior.
+- Deployment reverse-proxy streaming behavior.
 - Workload and resource consumption measurements.
 - Authorization changes during prolonged idle streaming outages.
 
 Investigate the intermittent Next.js destination stream closure
-message observed during browser verification.
+message observed during earlier browser verification.

@@ -663,6 +663,83 @@ polling fallback.
 - Multi-instance delivery and reverse-proxy behavior are verified
   separately.
 
+  ## Supporting verification — SSE connection lifecycle
+
+Scope: Epic 4.1.
+
+Status: PASS.
+
+Verification covered direct API disconnection, browser
+EventSource cancellation, Next.js proxy cancellation
+propagation and real API process termination.
+
+### Connection capacity recovery
+
+1. Establish five authenticated streams for one user.
+2. Verify that a sixth subscription receives HTTP 429.
+3. Disconnect one stream.
+4. Establish a replacement subscription.
+5. Verify notification delivery to all five active streams.
+6. Disconnect all clients and verify zero registered connections.
+7. Repeat subscription and disconnection for twenty cycles.
+
+Result: PASS.
+
+### Browser cancellation propagation
+
+Verified explicit EventSource closure and complete browser
+tab termination through the production Next.js application.
+
+All six browser lifecycle runs recovered the full connection
+capacity and verified subsequent notification delivery.
+
+| Measurement                            | Observed result |
+| -------------------------------------- | --------------: |
+| Successful browser lifecycle runs      |             6/6 |
+| Mean explicit disconnect recovery      |           12 ms |
+| Mean full tab closure recovery         |         52.8 ms |
+| Maximum observed tab closure recovery  |           93 ms |
+| Destination stream closure diagnostics |               0 |
+
+### Application shutdown
+
+Verified service-level shutdown and actual SIGTERM delivery
+to a separate compiled API process.
+
+| Acceptance criterion                               | Result |
+| -------------------------------------------------- | ------ |
+| Three authenticated active streams                 | PASS   |
+| Notification delivery before shutdown              | PASS   |
+| All responses complete cleanly                     | PASS   |
+| New subscriptions rejected during service shutdown | PASS   |
+| Repeated service shutdown remains safe             | PASS   |
+| Process exits within ten seconds                   | PASS   |
+| Forced termination unnecessary                     | PASS   |
+
+Observed process shutdown durations were 39 ms and 26 ms.
+
+The final regression passed 25 tests across PostgreSQL
+notifications, notification listener recovery and SSE
+endpoint lifecycle integration suites.
+
+### Verification environment and evidence
+
+- Isolated signaldesk_test PostgreSQL database.
+- Compiled NestJS API.
+- Production Next.js build and Chromium through Playwright.
+- Synthetic editor and viewer accounts.
+- API connection lifecycle commit: `37a3946`.
+- Browser cancellation verification commit: `1d26c4b`.
+
+Detailed implementation and measurement evidence is recorded
+in [Feedback processing](../FEEDBACK_PROCESSING.md#epic-417--connection-lifecycle-and-graceful-shutdown).
+
+### Verification boundaries
+
+Deployment reverse-proxy behavior, multi-instance delivery
+and resource consumption under representative concurrency
+require separate verification.
+
 ## A23 — Multiple API instances
 
 Scope: Epic 4.1.

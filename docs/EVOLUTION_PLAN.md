@@ -265,9 +265,10 @@ fallback during streaming failures.
 - [x] Implement browser EventSource integration.
 - [x] Reconcile processing state after connection and reconnection.
 - [x] Implement automatic polling fallback during streaming failures.
-- [ ] Support connection cleanup and graceful shutdown.
+- [x] Support connection cleanup and graceful shutdown.
+- [x] Verify disconnected clients and connection capacity recovery.
 - [ ] Configure and verify reverse-proxy streaming behavior.
-- [ ] Test disconnected clients and multiple API instances.
+- [ ] Verify processing notification delivery across multiple API instances.
 - [ ] Compare request volume, resource consumption and update latency.
 - [ ] Document operational limits and deployment behavior.
 
