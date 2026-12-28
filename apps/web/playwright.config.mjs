@@ -13,6 +13,18 @@ if (!process.env.BETTER_AUTH_SECRET) {
 
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
 
+const verifyProcessingProxy = process.env.PROCESSING_SSE_PROXY === "1";
+
+const apiBaseUrl = verifyProcessingProxy
+  ? "http://127.0.0.1:3102"
+  : "http://localhost:3101";
+
+if (verifyProcessingProxy && process.env.PROCESSING_SSE_ENABLED !== "true") {
+  throw new Error(
+    "Processing proxy verification requires PROCESSING_SSE_ENABLED=true.",
+  );
+}
+
 export default defineConfig({
   testDir: "./e2e",
   workers: 1,
@@ -49,7 +61,7 @@ export default defineConfig({
       reuseExistingServer: false,
       env: {
         ...process.env,
-        API_BASE_URL: "http://localhost:3101",
+        API_BASE_URL: apiBaseUrl,
       },
     },
   ],

@@ -1,0 +1,10 @@
+{
+	admin off
+	auto_https off
+}
+
+:3102 {
+	reverse_proxy host.docker.internal:3101 {
+		header_down X-SignalDesk-Test-Proxy caddy
+	}
+}

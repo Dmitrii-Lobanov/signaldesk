@@ -219,6 +219,61 @@ async function signInProcessingUser(page, email) {
   await expect(page).toHaveURL("http://localhost:3100/");
 }
 
+test("4.1.8.1 — Caddy forwards processing API requests", async ({
+  request,
+}) => {
+  test.skip(
+    process.env.PROCESSING_SSE_PROXY !== "1",
+    "Requires the isolated Caddy verification environment.",
+  );
+
+  test.setTimeout(30000);
+
+  const directApiUrl = "http://127.0.0.1:3101";
+
+  const proxyApiUrl = "http://127.0.0.1:3102";
+
+  const streamPath = `/workspaces/${workspaceId}/processing/events`;
+
+  // Verify direct API availability.
+  const direct = await request.get(`${directApiUrl}/`);
+
+  expect(direct.status()).toBe(200);
+
+  expect(direct.headers()["x-signaldesk-test-proxy"]).toBeUndefined();
+
+  // Verify that Caddy forwards ordinary HTTP requests.
+  const proxied = await request.get(`${proxyApiUrl}/`);
+
+  expect(proxied.status()).toBe(200);
+
+  expect(proxied.headers()["x-signaldesk-test-proxy"]).toBe("caddy");
+
+  expect(await proxied.text()).toBe(await direct.text());
+
+  // Verify that an anonymous SSE request remains unauthorized.
+  const unauthorized = await request.get(`${proxyApiUrl}${streamPath}`, {
+    headers: {
+      Accept: "text/event-stream",
+    },
+    timeout: 10000,
+  });
+
+  expect(unauthorized.status()).toBe(401);
+
+  expect(unauthorized.headers()["x-signaldesk-test-proxy"]).toBe("caddy");
+
+  console.log(
+    "[PASS 4.1.8.1] Caddy forwarding verified " +
+      JSON.stringify({
+        directStatus: direct.status(),
+        proxyStatus: proxied.status(),
+        unauthorizedStreamStatus: unauthorized.status(),
+        proxyHeaderVerified: true,
+      }),
+  );
+});
+
 test("4.1.7.2 — browser disconnect releases SSE proxy capacity", async ({
   page,
   context,
