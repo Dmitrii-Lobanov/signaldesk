@@ -274,6 +274,336 @@ test("4.1.8.1 — Caddy forwards processing API requests", async ({
   );
 });
 
+test("4.1.8.2 — Caddy preserves SSE delivery and heartbeat timing", async ({
+  page,
+}) => {
+  test.skip(
+    process.env.PROCESSING_SSE_PROXY !== "1",
+    "Requires the isolated Caddy verification environment.",
+  );
+
+  test.setTimeout(90000);
+
+  console.log("[4.1.8.2] Starting proxy streaming verification");
+
+  await signInProcessingUser(page, editorEmail);
+
+  const streamPath = "/api/processing/events";
+
+  const initialFeedbackId = randomUUID();
+  const subsequentFeedbackId = randomUUID();
+
+  try {
+    // Read raw SSE frames, including heartbeat comments.
+    const headers = await page.evaluate(async (path) => {
+      const controller = new AbortController();
+
+      const startedAt = performance.now();
+
+      const response = await fetch(path, {
+        method: "GET",
+        headers: {
+          Accept: "text/event-stream",
+        },
+        cache: "no-store",
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(70000),
+        ]),
+      });
+
+      if (!response.ok || !response.body) {
+        controller.abort();
+
+        throw new Error(`Unexpected SSE response: ${response.status}`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+
+      const observation = {
+        startedAt,
+        frames: [],
+        errors: [],
+        completed: false,
+      };
+
+      window.__proxyObservation = observation;
+      window.__proxyController = controller;
+
+      let buffer = "";
+
+      async function consume() {
+        try {
+          while (true) {
+            const result = await reader.read();
+
+            if (result.done) {
+              observation.completed = true;
+              return;
+            }
+
+            buffer += decoder.decode(result.value, {
+              stream: true,
+            });
+
+            buffer = buffer.replace(/\r\n/g, "\n");
+
+            while (true) {
+              const boundary = buffer.indexOf("\n\n");
+
+              if (boundary < 0) break;
+
+              const raw = buffer.slice(0, boundary);
+
+              buffer = buffer.slice(boundary + 2);
+
+              const receivedAt = performance.now();
+
+              if (raw.startsWith(":")) {
+                if (raw.trim() === ": heartbeat") {
+                  observation.frames.push({
+                    event: "heartbeat",
+                    receivedAt,
+                  });
+                }
+
+                continue;
+              }
+
+              const lines = raw.split("\n");
+
+              const event = lines
+                .find((line) => line.startsWith("event:"))
+                ?.slice(6)
+                .trim();
+
+              const data = lines
+                .find((line) => line.startsWith("data:"))
+                ?.slice(5)
+                .trim();
+
+              if (!event || !data) {
+                throw new Error("Invalid SSE frame");
+              }
+
+              observation.frames.push({
+                event,
+                data: JSON.parse(data),
+                receivedAt,
+              });
+            }
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            observation.errors.push(String(error));
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+
+      window.__proxyReaderTask = consume();
+
+      return {
+        status: response.status,
+        contentType: response.headers.get("content-type"),
+        cacheControl: response.headers.get("cache-control"),
+        contentEncoding: response.headers.get("content-encoding"),
+      };
+    }, streamPath);
+
+    expect(headers.status).toBe(200);
+
+    expect(headers.contentType).toContain("text/event-stream");
+
+    expect(headers.cacheControl).toContain("no-store");
+    expect(headers.cacheControl).toContain("no-transform");
+
+    console.log(
+      "[4.1.8.2] Streaming response headers verified " +
+        JSON.stringify(headers),
+    );
+
+    // Verify prompt initial reconciliation.
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() =>
+            window.__proxyObservation.frames.some(
+              (frame) => frame.event === "processing.reconcile",
+            ),
+          ),
+        {
+          timeout: 5000,
+          intervals: [50, 100, 250],
+        },
+      )
+      .toBe(true);
+
+    const initialReconciliationMs = await page.evaluate(() => {
+      const observation = window.__proxyObservation;
+
+      const frame = observation.frames.find(
+        (item) => item.event === "processing.reconcile",
+      );
+
+      return frame.receivedAt - observation.startedAt;
+    });
+
+    expect(initialReconciliationMs).toBeLessThan(2000);
+
+    console.log(
+      "[4.1.8.2] Initial reconciliation received " +
+        JSON.stringify({
+          initialReconciliationMs: Math.round(initialReconciliationMs),
+        }),
+    );
+
+    // Publish a notification and measure browser receipt.
+    async function measureNotification(feedbackId) {
+      const startedAt = await page.evaluate(() => performance.now());
+
+      await publishProcessingNotification(workspaceId, feedbackId);
+
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              (id) =>
+                window.__proxyObservation.frames.some(
+                  (frame) =>
+                    frame.event === "processing.changed" &&
+                    frame.data.feedbackId === id,
+                ),
+              feedbackId,
+            ),
+          {
+            timeout: 5000,
+            intervals: [50, 100, 250],
+          },
+        )
+        .toBe(true);
+
+      const receivedAt = await page.evaluate(
+        (id) =>
+          window.__proxyObservation.frames.find(
+            (frame) =>
+              frame.event === "processing.changed" &&
+              frame.data.feedbackId === id,
+          ).receivedAt,
+        feedbackId,
+      );
+
+      return receivedAt - startedAt;
+    }
+
+    const initialDeliveryMs = await measureNotification(initialFeedbackId);
+
+    expect(initialDeliveryMs).toBeLessThan(2000);
+
+    console.log(
+      "[4.1.8.2] Initial notification received " +
+        JSON.stringify({
+          initialDeliveryMs: Math.round(initialDeliveryMs),
+        }),
+    );
+
+    // Leave the connection idle for two heartbeat cycles.
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              window.__proxyObservation.frames.filter(
+                (frame) => frame.event === "heartbeat",
+              ).length,
+          ),
+        {
+          timeout: 40000,
+          intervals: [250, 500, 1000],
+        },
+      )
+      .toBeGreaterThanOrEqual(2);
+
+    const heartbeatTiming = await page.evaluate(() => {
+      const observation = window.__proxyObservation;
+
+      const heartbeats = observation.frames.filter(
+        (frame) => frame.event === "heartbeat",
+      );
+
+      return {
+        firstHeartbeatMs: heartbeats[0].receivedAt - observation.startedAt,
+        heartbeatIntervalMs:
+          heartbeats[1].receivedAt - heartbeats[0].receivedAt,
+      };
+    });
+
+    expect(heartbeatTiming.firstHeartbeatMs).toBeGreaterThanOrEqual(13000);
+
+    expect(heartbeatTiming.firstHeartbeatMs).toBeLessThan(20000);
+
+    expect(heartbeatTiming.heartbeatIntervalMs).toBeGreaterThanOrEqual(13000);
+
+    expect(heartbeatTiming.heartbeatIntervalMs).toBeLessThan(18000);
+
+    console.log(
+      "[4.1.8.2] Heartbeat timing verified " +
+        JSON.stringify({
+          firstHeartbeatMs: Math.round(heartbeatTiming.firstHeartbeatMs),
+          heartbeatIntervalMs: Math.round(heartbeatTiming.heartbeatIntervalMs),
+        }),
+    );
+
+    // Verify that the idle stream remains operational.
+    const subsequentDeliveryMs =
+      await measureNotification(subsequentFeedbackId);
+
+    expect(subsequentDeliveryMs).toBeLessThan(2000);
+
+    const observation = await page.evaluate(() => window.__proxyObservation);
+
+    expect(observation.errors).toEqual([]);
+
+    expect(observation.completed).toBe(false);
+
+    for (const id of [initialFeedbackId, subsequentFeedbackId]) {
+      const matching = observation.frames.filter(
+        (frame) =>
+          frame.event === "processing.changed" && frame.data.feedbackId === id,
+      );
+
+      expect(matching).toHaveLength(1);
+    }
+
+    console.log(
+      "[PASS 4.1.8.2] Proxy streaming behavior verified " +
+        JSON.stringify({
+          runId,
+          initialReconciliationMs: Math.round(initialReconciliationMs),
+          initialDeliveryMs: Math.round(initialDeliveryMs),
+          firstHeartbeatMs: Math.round(heartbeatTiming.firstHeartbeatMs),
+          heartbeatIntervalMs: Math.round(heartbeatTiming.heartbeatIntervalMs),
+          subsequentDeliveryMs: Math.round(subsequentDeliveryMs),
+          contentEncoding: headers.contentEncoding,
+          streamErrors: observation.errors.length,
+          streamCompletedUnexpectedly: observation.completed,
+        }),
+    );
+  } finally {
+    await page.evaluate(async () => {
+      window.__proxyController?.abort();
+
+      await window.__proxyReaderTask;
+
+      delete window.__proxyObservation;
+      delete window.__proxyController;
+      delete window.__proxyReaderTask;
+    });
+  }
+});
+
 test("4.1.7.2 — browser disconnect releases SSE proxy capacity", async ({
   page,
   context,
