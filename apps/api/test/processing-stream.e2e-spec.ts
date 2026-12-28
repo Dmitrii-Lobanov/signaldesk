@@ -782,6 +782,235 @@ describe('Processing SSE endpoint (e2e)', () => {
     }
   }, 75000);
 
+  it('A23.2 — preserves notification delivery during an API instance restart', async () => {
+    const instances: Awaited<ReturnType<typeof startApiProcess>>[] = [];
+
+    const connections: Awaited<ReturnType<typeof connectStream>>[] = [];
+
+    async function createProcessingJob() {
+      const feedbackId = randomUUID();
+      const jobId = randomUUID();
+
+      await fixture.database.transaction(async (manager) => {
+        await manager.query(
+          `INSERT INTO feedback (
+           id,
+           workspace_id,
+           content
+         )
+         VALUES ($1, $2, $3)`,
+          [
+            feedbackId,
+            fixture.workspaceId,
+            `A23.2 restart verification ${feedbackId}`,
+          ],
+        );
+
+        await manager.query(
+          `INSERT INTO feedback_processing_jobs (
+           id,
+           workspace_id,
+           feedback_id,
+           content_revision,
+           processor_version
+         )
+         VALUES ($1, $2, $3, 1, $4)`,
+          [jobId, fixture.workspaceId, feedbackId, 'feedback-normalization-v1'],
+        );
+      });
+
+      return feedbackId;
+    }
+
+    async function expectNotification(
+      stream: Awaited<ReturnType<typeof connectStream>>,
+      feedbackId: string,
+    ) {
+      expect(await stream.nextFrame()).toEqual({
+        event: 'processing.changed',
+        data: {
+          schemaVersion: 1,
+          feedbackId,
+        },
+      });
+    }
+
+    async function expectReconciliation(
+      stream: Awaited<ReturnType<typeof connectStream>>,
+    ) {
+      expect(await stream.nextFrame()).toEqual({
+        event: 'processing.reconcile',
+        data: {
+          schemaVersion: 1,
+        },
+      });
+    }
+
+    try {
+      // Phase 1 — establish two healthy API instances.
+      const instanceA = await startApiProcess();
+
+      instances.push(instanceA);
+
+      const instanceB = await startApiProcess();
+
+      instances.push(instanceB);
+
+      expect(instanceA.child.pid).toBeDefined();
+      expect(instanceB.child.pid).toBeDefined();
+
+      expect(instanceA.child.pid).not.toBe(instanceB.child.pid);
+
+      const survivingPid = instanceB.child.pid;
+
+      console.log(
+        '[A23.2] Two API instances established ' +
+          JSON.stringify({
+            instanceA: instanceA.child.pid,
+            instanceB: instanceB.child.pid,
+          }),
+      );
+
+      const streamA = await connectStream(
+        instanceA.apiUrl + path,
+        fixture.editorCookie,
+      );
+
+      connections.push(streamA);
+
+      const streamB = await connectStream(
+        instanceB.apiUrl + path,
+        fixture.viewerCookie,
+      );
+
+      connections.push(streamB);
+
+      await Promise.all([
+        expectReconciliation(streamA),
+        expectReconciliation(streamB),
+      ]);
+
+      // Phase 2 — establish a positive delivery baseline.
+      const beforeRestart = await createProcessingJob();
+
+      await Promise.all([
+        expectNotification(streamA, beforeRestart),
+        expectNotification(streamB, beforeRestart),
+      ]);
+
+      console.log('[A23.2] Both instances received the initial notification');
+
+      // Phase 3 — terminate instance A.
+      const shutdownStartedAt = performance.now();
+
+      const [closedFrame] = await Promise.all([
+        streamA.nextFrame(),
+        instanceA.stop(),
+      ]);
+
+      expect(closedFrame).toBeNull();
+
+      const terminated = await instanceA.exited;
+
+      expect(
+        (terminated.code === 0 && terminated.signal === null) ||
+          (terminated.code === null && terminated.signal === 'SIGTERM'),
+      ).toBe(true);
+
+      const shutdownDurationMs = performance.now() - shutdownStartedAt;
+
+      console.log(
+        '[A23.2] Instance A terminated gracefully ' +
+          JSON.stringify({
+            shutdownDurationMs: Math.round(shutdownDurationMs),
+            exitCode: terminated.code,
+            exitSignal: terminated.signal,
+          }),
+      );
+
+      // Phase 4 — instance B must continue independently.
+      expect(instanceB.child.pid).toBe(survivingPid);
+      expect(instanceB.child.exitCode).toBeNull();
+      expect(instanceB.child.signalCode).toBeNull();
+
+      const duringRestart = await createProcessingJob();
+
+      await expectNotification(streamB, duringRestart);
+
+      console.log(
+        '[A23.2] Surviving instance delivered notification during outage',
+      );
+
+      // Phase 5 — establish a replacement API process.
+      const restartStartedAt = performance.now();
+
+      const replacement = await startApiProcess();
+
+      instances.push(replacement);
+
+      expect(replacement.child.pid).toBeDefined();
+
+      expect(replacement.child.pid).not.toBe(instanceA.child.pid);
+
+      expect(replacement.child.pid).not.toBe(instanceB.child.pid);
+
+      const replacementStream = await connectStream(
+        replacement.apiUrl + path,
+        fixture.editorCookie,
+      );
+
+      connections.push(replacementStream);
+
+      await expectReconciliation(replacementStream);
+
+      const replacementReadyMs = performance.now() - restartStartedAt;
+
+      console.log(
+        '[A23.2] Replacement instance ready ' +
+          JSON.stringify({
+            pid: replacement.child.pid,
+            replacementReadyMs: Math.round(replacementReadyMs),
+          }),
+      );
+
+      // Phase 6 — both instances must receive new notifications.
+      const afterRestart = await createProcessingJob();
+
+      await Promise.all([
+        expectNotification(replacementStream, afterRestart),
+        expectNotification(streamB, afterRestart),
+      ]);
+
+      // The surviving API process must still be the original process.
+      expect(instanceB.child.pid).toBe(survivingPid);
+      expect(instanceB.child.exitCode).toBeNull();
+      expect(instanceB.child.signalCode).toBeNull();
+
+      console.log(
+        '[PASS A23.2] API restart and uninterrupted delivery verified ' +
+          JSON.stringify({
+            originalPid: instanceA.child.pid,
+            survivingPid,
+            replacementPid: replacement.child.pid,
+            shutdownDurationMs: Math.round(shutdownDurationMs),
+            replacementReadyMs: Math.round(replacementReadyMs),
+            survivingStreamNotifications: 3,
+            notificationsBeforeRestart: 2,
+            notificationsDuringRestart: 1,
+            notificationsAfterRestart: 2,
+            replacementReconciled: true,
+            survivingStreamPreserved: true,
+          }),
+      );
+    } finally {
+      for (const connection of connections) {
+        connection.close();
+      }
+
+      await Promise.all(instances.map((instance) => instance.stop()));
+    }
+  }, 90000);
+
   it('gracefully closes active SSE streams when the API receives SIGTERM', async () => {
     const instance = await startApiProcess();
 
