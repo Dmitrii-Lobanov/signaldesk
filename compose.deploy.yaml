@@ -78,6 +78,7 @@ services:
       dockerfile: apps/web/Dockerfile
     environment:
       API_BASE_URL: http://api:3001
+      WEBHOOK_PUBLIC_BASE_URL: "${WEBHOOK_PUBLIC_BASE_URL:-}"
       AI_SUGGESTIONS_ENABLED: "true"
       PROCESSING_SSE_ENABLED: "${PROCESSING_SSE_ENABLED:-false}"
       PORT: "3000"

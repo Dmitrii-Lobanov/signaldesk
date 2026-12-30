@@ -1,0 +1,287 @@
+.sectionHeader,
+.cardHeader,
+.actions,
+.copyRow,
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.sectionHeader {
+  margin-bottom: 1.25rem;
+}
+
+.sectionHeader h2 {
+  margin: 0;
+  font-size: 1.35rem;
+}
+
+.cardHeader {
+  align-items: flex-start;
+}
+
+.cardHeader > div {
+  min-width: 0;
+}
+
+.cardHeader h3 {
+  margin: 0 0 0.3rem;
+  font-size: 1.1rem;
+  overflow-wrap: anywhere;
+}
+
+.list {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.integration,
+.delivery {
+  display: grid;
+  min-width: 0;
+  gap: 1rem;
+  padding-block: 1.5rem;
+}
+
+.integration:first-child,
+.delivery:first-child {
+  padding-top: 0.25rem;
+}
+
+.integration:last-child,
+.delivery:last-child {
+  padding-bottom: 0.25rem;
+}
+
+.integration + .integration,
+.delivery + .delivery {
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
+}
+
+.muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.label {
+  margin: 0 0 0.45rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.role {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.active,
+.disabled {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+  border-radius: 999px;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.active::before,
+.disabled::before {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.active {
+  color: #166534;
+  background: #dcfce7;
+}
+
+.disabled {
+  color: #52525b;
+  background: #e4e4e7;
+}
+
+.endpoint {
+  min-width: 0;
+}
+
+.copyRow {
+  align-items: flex-start;
+}
+
+.code {
+  flex: 1;
+  min-width: 0;
+  display: block;
+  padding: 0.8rem 1rem;
+  overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
+  border-radius: 8px;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  user-select: all;
+}
+
+.copyControl {
+  display: grid;
+  justify-items: start;
+  gap: 0.25rem;
+}
+
+.copyStatus {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.copyStatus:empty {
+  display: none;
+}
+
+.secondaryButton {
+  min-height: 42px;
+  padding: 0.6rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--foreground);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.secondaryButton:hover {
+  background: var(--background);
+}
+
+.actions {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  font-size: 0.9rem;
+}
+
+.notice {
+  margin: 0;
+  padding: 1rem 1.25rem;
+  border-left: 3px solid var(--link);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--link) 6%, var(--surface));
+  color: var(--foreground);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.notice p {
+  margin: 0;
+}
+
+.notice p + p {
+  margin-top: 0.4rem;
+}
+
+.integrationId code {
+  overflow-wrap: anywhere;
+}
+
+.empty {
+  padding: 2rem 1rem;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+}
+
+.empty h3 {
+  margin: 0 0 0.5rem;
+}
+
+.empty p {
+  margin-bottom: 0.5rem;
+  color: var(--muted);
+}
+
+.instructions {
+  margin: 0;
+  padding-left: 1.35rem;
+  color: var(--muted);
+}
+
+.instructions li + li {
+  margin-top: 0.7rem;
+}
+
+.details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin: 0;
+}
+
+.details dt {
+  margin-bottom: 0.25rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.details dd {
+  margin: 0;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.details code {
+  font-size: 0.82rem;
+}
+
+.pagination {
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid color-mix(in srgb, var(--border) 35%, transparent);
+  font-size: 0.9rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  .active {
+    color: #bbf7d0;
+    background: #14532d;
+  }
+
+  .disabled {
+    color: #e4e4e7;
+    background: #3f3f46;
+  }
+}
+
+@media (max-width: 640px) {
+  .sectionHeader,
+  .copyRow {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cardHeader {
+    flex-wrap: wrap;
+  }
+
+  .details {
+    grid-template-columns: 1fr;
+  }
+
+  .copyControl {
+    justify-items: stretch;
+  }
+
+  .secondaryButton {
+    width: 100%;
+  }
+}
