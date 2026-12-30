@@ -1,18 +1,15 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-
 import { SignOutButton } from "../sign-out-button";
-
 import {
   getIntegrationAccount,
   getIntegrations,
   getWebhookUrl,
   parseOffset,
 } from "./integration-api";
-
 import { CopyButton } from "./copy-button";
+import { IntegrationDialog } from "./integration-dialog";
 import { Pagination } from "./pagination";
-
 import shared from "../page.module.css";
 import styles from "./integrations.module.css";
 
@@ -97,6 +94,10 @@ export default async function IntegrationsPage({
         <section className={shared.panel} aria-labelledby="webhooks-heading">
           <div className={styles.sectionHeader}>
             <h2 id="webhooks-heading">Webhook integrations</h2>
+
+            {account.data.role === "editor" && (
+              <IntegrationDialog mode="create" />
+            )}
           </div>
 
           {!result.ok ? (
@@ -188,6 +189,23 @@ export default async function IntegrationsPage({
                           >
                             View delivery history →
                           </Link>
+
+                          {account.data.role === "editor" &&
+                            integration.status === "active" && (
+                              <div className={styles.managementActions}>
+                                <IntegrationDialog
+                                  mode="rotate"
+                                  integrationId={integration.id}
+                                  integrationName={integration.name}
+                                />
+
+                                <IntegrationDialog
+                                  mode="disable"
+                                  integrationId={integration.id}
+                                  integrationName={integration.name}
+                                />
+                              </div>
+                            )}
                         </div>
                       </li>
                     );
