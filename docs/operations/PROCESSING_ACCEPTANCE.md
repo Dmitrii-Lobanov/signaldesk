@@ -858,6 +858,119 @@ Both clients received a subsequent processing notification.
 Recovery duration includes SSE connection establishment,
 initial reconciliation and authoritative status retrieval.
 
+## A24 — Reverse-proxy streaming and cancellation
+
+### Objective
+
+Verify that authenticated processing subscriptions remain functional
+through reverse proxies and release upstream resources when clients
+disconnect.
+
+### Verification
+
+- Establish an authenticated subscription through Caddy.
+- Verify initial processing reconciliation.
+- Verify processing notification delivery.
+- Verify heartbeat delivery.
+- Verify upstream cleanup following client cancellation.
+- Verify authenticated streaming through the deployed web and API path.
+- Verify repeated navigation without exhausting per-user stream capacity.
+
+### Evidence
+
+The isolated Caddy verification covered delivery, heartbeat timing
+and connection cleanup.
+
+Vercel request cancellation was enabled for the processing events
+route following observed upstream subscription accumulation.
+
+Nine subsequent navigation checks completed without HTTP 429 errors.
+
+A deployed authenticated stream remained connected for 120 seconds.
+
+Extended hosting timeout recovery remains deferred.
+
+Result — PASS within the observed deployment scope.
+
+## A25 — Concurrent streaming and resource recovery
+
+### Objective
+
+Verify concurrent authenticated subscriptions, repeated notification
+delivery, heartbeat continuity and resource recovery.
+
+### Implementation
+
+`scripts/processing/sse-load.mjs`
+
+### Acceptance criteria
+
+- All requested subscriptions are established.
+- All subscriptions complete the measurement window.
+- Every subscription receives at least three heartbeats.
+- Every published test notification reaches every subscription.
+- Missing deliveries cause verification failure.
+- Resource consumption is recorded during the workload.
+- Resource recovery is observed after disconnection.
+- Synthetic test records are cleaned up.
+
+### Evidence
+
+| Concurrent streams | Expected deliveries | Successful deliveries | Missing |
+| ------------------ | ------------------: | --------------------: | ------: |
+| 10                 |                 100 |                   100 |       0 |
+| 100                |               1,000 |                 1,000 |       0 |
+| 500                |               5,000 |                 5,000 |       0 |
+
+All workloads used gradual connection establishment.
+
+The largest workload recorded a p95 notification delivery latency
+of 69.50 milliseconds.
+
+Database connections returned to one after the recovery period
+in all three workloads.
+
+Result — PASS.
+
+## A26 — Polling and streaming comparison
+
+### Objective
+
+Establish the request volume and resource consumption of authenticated
+polling and compare observed browser update behavior with SSE.
+
+### Implementation
+
+- `scripts/processing/polling-load.mjs`
+- `scripts/processing/sse-load.mjs`
+- A19 and A20 browser acceptance scenarios.
+
+### Evidence
+
+| Measurement                           |     Result |
+| ------------------------------------- | ---------: |
+| Concurrent polling clients            |         10 |
+| Polling duration                      | 60 seconds |
+| Successful status requests            |        120 |
+| Failed status requests                |          0 |
+| Average HTTP response latency         |   14.45 ms |
+| Polling completion-to-visible latency |   5,364 ms |
+| SSE completion-to-visible latency     |      64 ms |
+
+The browser observations establish the measured update behavior
+for the individual acceptance scenarios.
+
+The concurrent workload measurements provide local resource and
+request-volume evidence.
+
+Larger polling workloads and production capacity certification
+remain outside the measured scope.
+
+Detailed measurements and limitations are recorded in
+[Feedback processing](../FEEDBACK_PROCESSING.md).
+
+Result — PASS within the documented comparison scope.
+
 ### Consolidated regression
 
 | Test suite                                     | Passed |

@@ -267,10 +267,10 @@ fallback during streaming failures.
 - [x] Implement automatic polling fallback during streaming failures.
 - [x] Support connection cleanup and graceful shutdown.
 - [x] Verify disconnected clients and connection capacity recovery.
-- [ ] Configure and verify reverse-proxy streaming behavior.
+- [x] Configure and verify reverse-proxy streaming behavior.
 - [x] Verify processing notification delivery across multiple API instances.
-- [ ] Compare request volume, resource consumption and update latency.
-- [ ] Document operational limits and deployment behavior.
+- [x] Compare request volume, resource consumption and update latency.
+- [x] Document operational limits and deployment behavior.
 
 ### Completion criteria
 
@@ -282,6 +282,33 @@ Streaming failures do not prevent feedback capture, processing,
 inspection or authorized recovery.
 
 Workspace isolation is preserved across all subscriptions.
+
+### Completion record
+
+Epic 4.1 is complete within the documented verification scope.
+
+Authenticated Server-Sent Events provide processing change
+notifications with authoritative state reconciliation and automatic
+polling fallback.
+
+Verification includes browser behavior, authorization, connection
+lifecycle, graceful shutdown, multiple API instances, reverse-proxy
+delivery and local concurrent workloads.
+
+The largest repeated delivery workload established 500 concurrent
+subscriptions and observed 5,000 successful deliveries without
+missing notifications.
+
+Extended production capacity and long-duration resilience testing
+remain follow-up operational work.
+
+Evidence:
+
+- [Feedback processing](FEEDBACK_PROCESSING.md)
+- [Processing acceptance](operations/PROCESSING_ACCEPTANCE.md)
+- [Real-time processing architecture](decisions/0006-real-time-processing-updates.md)
+- [SSE benchmark](../scripts/processing/sse-load.mjs)
+- [Polling benchmark](../scripts/processing/polling-load.mjs)
 
 ## Epic 5 — Add webhook ingestion and integrations
 

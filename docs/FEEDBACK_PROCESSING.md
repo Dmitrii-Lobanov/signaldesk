@@ -15,7 +15,9 @@ during Epic 4.
 Acceptance criteria and verification status are maintained in
 [Processing acceptance](operations/PROCESSING_ACCEPTANCE.md).
 
-Real-time processing notifications are planned separately in Epic 4.1.
+Epic 4.1 implements authenticated real-time processing notifications
+with PostgreSQL LISTEN/NOTIFY, Server-Sent Events, authoritative
+state reconciliation and automatic polling fallback.
 
 ## User outcome
 
@@ -187,7 +189,7 @@ server-to-client notifications.
 
 PostgreSQL remains the authoritative source of processing state.
 
-The planned notification flow is:
+The implemented notification flow is:
 
 1. A worker commits a processing state transition.
 2. PostgreSQL delivers a notification after transaction commit.
@@ -3250,8 +3252,7 @@ Verified behavior:
 - Per-user connection limits are enforced.
 - Service shutdown closes active streams.
 
-Browser integration is verified below. Streaming recovery, reverse-proxy
-behavior and workload measurements remain pending.
+Browser integration is verified below.
 
 ### Browser EventSource verification
 
@@ -3292,7 +3293,6 @@ database update. Latency is measured from database acknowledgement
 to the Playwright visibility assertion.
 
 These measurements represent individual local verification runs.
-Repeated workload measurements remain pending.
 
 ### Streaming interruption and recovery verification
 
@@ -3845,11 +3845,280 @@ cost.
 Detailed verification evidence is recorded in
 [Processing acceptance criteria](operations/PROCESSING_ACCEPTANCE.md#a23--multiple-api-instances).
 
-#### Remaining verification
+### Epic 4.1.8 — Reverse-proxy and deployment verification
 
-- Deployment reverse-proxy streaming behavior.
-- Workload and resource consumption measurements.
-- Authorization changes during prolonged idle streaming outages.
+Authenticated processing streams were verified through an isolated
+Caddy reverse proxy and the deployed Vercel, Caddy and EC2 API path.
+
+The isolated Caddy verification covered notification delivery,
+heartbeat timing and connection cleanup.
+
+Deployment verification established that authenticated subscriptions
+received initial reconciliation events.
+
+Repeated browser navigation initially exhausted the per-user stream
+limit because upstream subscriptions remained open.
+
+Request cancellation was enabled for the Vercel processing events
+function through `apps/web/vercel.json`.
+
+Following deployment, nine sequential navigation checks returned
+successful streaming responses without HTTP 429 errors.
+
+An authenticated stream remained connected for 120 seconds during
+the observed deployment verification.
+
+Relevant implementation commits:
+
+- `c62b19a` — Caddy streaming verification.
+- `27e033c` — Deployment feature flag configuration.
+- `a812a15` — Vercel request cancellation.
+
+### Epic 4.1.9 — Workload and resource measurements
+
+#### Verification environment
+
+- Local macOS development environment.
+- Node.js v24.17.0.
+- Compiled NestJS API.
+- Isolated PostgreSQL processing test database.
+- Synthetic authenticated workspace members.
+- Direct API connections.
+- Five concurrent clients per authenticated user.
+- Sixty-second measurement window.
+- Five-second resource sampling interval.
+- Thirty-second resource recovery period.
+
+Benchmark implementations:
+
+- `scripts/processing/sse-load.mjs`
+- `scripts/processing/polling-load.mjs`
+
+#### Concurrent SSE delivery
+
+The benchmark established connections gradually in batches of
+25 connections every 500 milliseconds.
+
+After all subscriptions were established, ten synthetic PostgreSQL
+notifications were published at five-second intervals.
+
+Each notification was expected to reach every subscribed client.
+
+| Metric                     |   10 streams |  100 streams |  500 streams |
+| -------------------------- | -----------: | -----------: | -----------: |
+| Authenticated users        |            2 |           20 |          100 |
+| Established streams        |           10 |          100 |          500 |
+| Completed streams          |           10 |          100 |          500 |
+| Published notifications    |           10 |           10 |           10 |
+| Expected deliveries        |          100 |        1,000 |        5,000 |
+| Successful deliveries      |          100 |        1,000 |        5,000 |
+| Missing deliveries         |            0 |            0 |            0 |
+| Delivery rate              |         100% |         100% |         100% |
+| Average delivery latency   |     12.33 ms |     12.25 ms |     41.42 ms |
+| p95 delivery latency       |     22.03 ms |     23.28 ms |     69.50 ms |
+| Maximum delivery latency   |     22.38 ms |     28.38 ms |     86.98 ms |
+| Heartbeats received        |           30 |          388 |        2,000 |
+| Average heartbeat interval | 15,003.59 ms | 15,000.01 ms | 15,001.16 ms |
+
+Delivery latency includes PostgreSQL notification publication and
+receipt of the corresponding SSE event by the benchmark client.
+
+The measurement excludes subsequent status retrieval and browser
+rendering.
+
+#### SSE resource consumption
+
+| Metric                         | 10 streams | 100 streams | 500 streams |
+| ------------------------------ | ---------: | ----------: | ----------: |
+| Average CPU                    |      2.64% |       0.88% |       4.15% |
+| Maximum sampled CPU            |      24.5% |        4.2% |        6.2% |
+| Average RSS                    |  54.90 MiB |   91.18 MiB |  127.85 MiB |
+| Maximum sampled RSS            | 103.66 MiB |  109.45 MiB |  155.73 MiB |
+| Average DB connections         |       7.50 |        7.83 |        7.67 |
+| Maximum sampled DB connections |         15 |          17 |          16 |
+| Recovery CPU                   |         0% |          0% |          0% |
+| Recovery RSS                   |  34.48 MiB |   35.23 MiB |   39.16 MiB |
+| Recovery DB connections        |          1 |           1 |           1 |
+
+All three workloads completed successfully.
+
+Database connection counts include observed client backends in the
+isolated test database, excluding the monitoring query itself.
+
+Resource measurements are sampled observations. Short-lived peaks
+may occur between samples.
+
+#### Authenticated polling workload
+
+Ten concurrent clients requested the processing status of a pending
+feedback job using the existing authenticated status endpoint.
+
+Requests were staggered across the five-second polling interval.
+
+| Metric                         |     Result |
+| ------------------------------ | ---------: |
+| Concurrent clients             |         10 |
+| Authenticated users            |          2 |
+| Duration                       | 60 seconds |
+| Polling interval               |  5 seconds |
+| Total requests                 |        120 |
+| Successful requests            |        120 |
+| Failed requests                |          0 |
+| Requests per second            |          2 |
+| Requests per client            |         12 |
+| Average response latency       |   14.45 ms |
+| p95 response latency           |   25.53 ms |
+| Maximum response latency       |   64.85 ms |
+| Average CPU                    |      2.51% |
+| Maximum sampled CPU            |      25.5% |
+| Average RSS                    |  67.85 MiB |
+| Maximum sampled RSS            |  99.84 MiB |
+| Maximum sampled DB connections |          4 |
+| Recovery CPU                   |         0% |
+| Recovery RSS                   |  35.14 MiB |
+| Recovery DB connections        |          1 |
+
+Polling HTTP response latency measures the duration of individual
+requests. Processing change detection also depends on the time
+remaining before the next scheduled request.
+
+#### Browser update latency comparison
+
+Previously recorded A19 and A20 browser acceptance scenarios
+measured processing completion through visible browser updates.
+
+| Metric                               |  Polling |   SSE |
+| ------------------------------------ | -------: | ----: |
+| Completion-to-visible latency        | 5,364 ms | 64 ms |
+| Additional terminal polling requests |        0 |     0 |
+
+The SSE browser scenario observed zero additional status requests
+during an eleven-second idle processing period and one additional
+status request following processing completion.
+
+The polling fallback scenario recovered processing completion
+within 4,404 milliseconds during a streaming interruption.
+
+These results demonstrate the potential responsiveness benefit of
+event-driven reconciliation under the verified conditions.
+
+#### Request volume comparison
+
+Continuous five-second polling produces approximately twelve status
+requests per active client per minute, assuming negligible response
+time.
+
+| Active clients | Estimated polling requests per minute |
+| -------------- | ------------------------------------: |
+| 10             |                                   120 |
+| 100            |                                 1,200 |
+| 500            |                                 6,000 |
+
+The ten-client workload confirmed the estimated request volume.
+
+The larger polling workloads are projections.
+
+SSE maintains persistent subscriptions and performs authoritative
+status retrieval following relevant notifications, initial
+reconciliation, reconnection and periodic safety reconciliation.
+
+Actual request savings depend on processing activity, connection
+stability and the number of relevant notifications.
+
+#### Measurement limitations
+
+- The workload measurements were performed locally.
+- Production infrastructure was not subjected to equivalent load.
+- The largest measured polling workload contained ten clients.
+- SSE and polling resource measurements used different workloads.
+- SSE publication measurements exclude browser rendering.
+- Initial simultaneous creation of 500 connections produced local
+  connection resets.
+- Gradual connection establishment subsequently succeeded.
+- An earlier single-notification workload recorded a maximum delivery
+  latency of 960.34 milliseconds at 500 connections.
+- The cause of the earlier latency variation remains unconfirmed.
+- The benchmark does not establish sustained production capacity,
+  long-duration memory stability or a service-level guarantee.
+
+### Epic 4.1.10 — Operational limits and deployment behavior
+
+| Setting                                         | Value                  |
+| ----------------------------------------------- | ---------------------- |
+| Maximum streams per API process                 | 500                    |
+| Maximum streams per user per API process        | 5                      |
+| Maximum pending feedback identifiers per stream | 100                    |
+| Heartbeat interval                              | 15 seconds             |
+| Polling fallback interval                       | 5 seconds              |
+| Connected active-state reconciliation interval  | 60 seconds             |
+| Initial reconnection delay                      | 1 second               |
+| Maximum reconnection delay                      | 30 seconds             |
+| Streaming feature flag                          | PROCESSING_SSE_ENABLED |
+| Default streaming feature flag                  | false                  |
+
+Connection limits are enforced independently by each API instance.
+
+Excessive pending feedback identifiers trigger authoritative state
+reconciliation.
+
+Each API process maintains its own PostgreSQL notification listener.
+
+Production capacity planning must account for:
+
+- API replica count.
+- Database connection budgets.
+- Concurrent subscriptions.
+- File descriptor limits.
+- Heartbeat authorization queries.
+- Notification distribution costs.
+- Reverse-proxy timeouts.
+- Hosting platform execution limits.
+- Reconnection bursts.
+
+#### Deployment and rollback
+
+Enable streaming through PROCESSING_SSE_ENABLED in the applicable
+deployment environment.
+
+Verify authenticated stream establishment, initial reconciliation,
+heartbeat delivery, browser cancellation and polling recovery.
+
+Disable the feature flag and redeploy affected components to restore
+the polling-based frontend behavior.
+
+Existing processing jobs, transactional outbox events and RabbitMQ
+delivery remain independent of the selected browser update transport.
+
+#### Deferred operational verification
+
+The following items remain available for subsequent resilience work:
+
+- Extended production streaming timeout and recovery verification.
+- Long-duration resource stability testing.
+- Production-equivalent workload testing.
+- Authorization changes during prolonged streaming outages.
 - Investigation of the intermittent Next.js destination stream
   closure diagnostic.
-- Final operational limits and deployment documentation.
+
+### Epic 4.1 — Completion
+
+The verified implementation provides:
+
+- Authenticated workspace-scoped real-time processing updates.
+- Transactionally published PostgreSQL notifications.
+- Automatic browser state reconciliation.
+- Polling fallback during streaming interruption.
+- Session expiration and membership revocation handling.
+- Connection cleanup and graceful shutdown.
+- Multi-instance notification delivery.
+- Reverse-proxy streaming support.
+- Configurable deployment behavior.
+- Reproducible local workload benchmarks.
+
+PostgreSQL remains the authoritative processing state store.
+
+RabbitMQ remains responsible for durable asynchronous work.
+
+SSE provides transient processing change notifications.
+
+Result — PASS within the documented verification scope.
