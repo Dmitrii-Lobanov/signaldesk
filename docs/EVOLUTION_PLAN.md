@@ -312,7 +312,7 @@ Evidence:
 
 ## Epic 5 — Add webhook ingestion and integrations
 
-- [ ] Define a source-neutral incoming feedback format.
+- [x] Define a source-neutral incoming feedback format.
 - [ ] Add workspace-scoped integration credentials.
 - [ ] Verify signatures and timestamps; validate and limit payloads.
 - [ ] Deduplicate deliveries by integration and source event ID.
@@ -324,6 +324,42 @@ Evidence:
 
 Completion: an external simulator can securely submit feedback, and
 repeated deliveries do not create duplicate feedback records.
+
+### Epic 5.1 — Integration persistence and architecture
+
+- [x] Define the incoming feedback event contract.
+- [x] Design workspace-scoped integration ownership.
+- [x] Add integration persistence and lifecycle constraints.
+- [x] Add encrypted credential storage columns.
+- [x] Enforce one active credential per integration.
+- [x] Add accepted webhook delivery persistence.
+- [x] Enforce integration-scoped event uniqueness.
+- [x] Enforce workspace consistency through composite foreign keys.
+- [x] Define integration management permissions.
+- [x] Add permission unit tests.
+- [x] Add database constraint and migration verification tooling.
+- [x] Record the webhook ingestion architecture decision.
+
+Implementation references:
+
+- [ADR 0007](decisions/0007-webhook-ingestion.md)
+- [Database migration](../apps/api/src/migrations/1792600000000-WebhookIntegrations.ts)
+- [Integration contracts](../apps/api/src/integrations/integration.types.ts)
+- [Integration permissions](../apps/api/src/integrations/integration.permissions.ts)
+- [Schema verification](../scripts/integrations/verify-schema.mjs)
+
+### Epic 5.2 — Secure webhook ingestion
+
+- [ ] Implement credential encryption and decryption.
+- [ ] Implement signing secret generation.
+- [ ] Preserve the original HTTP request body for verification.
+- [ ] Verify webhook signatures and timestamps.
+- [ ] Enforce payload size and runtime validation.
+- [ ] Implement integration-scoped idempotency.
+- [ ] Implement conflicting payload detection.
+- [ ] Create feedback, processing jobs and outbox events atomically.
+- [ ] Reject disabled integrations.
+- [ ] Verify successful, duplicate, concurrent and rejected deliveries.
 
 ## Epic 6 — Add recovery controls and processing screens
 
