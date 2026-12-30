@@ -48,3 +48,15 @@ export interface IssuedIntegrationCredential {
   signingSecret: string;
   createdAt: string;
 }
+
+export interface IntegrationCreationResult {
+  integration: IntegrationSummary;
+  credential: IssuedIntegrationCredential;
+}
+
+export interface IntegrationPage<T> {
+  items: T[];
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}
