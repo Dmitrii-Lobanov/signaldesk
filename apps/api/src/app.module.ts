@@ -9,6 +9,7 @@ import { WorkspaceMembership } from './workspaces/workspace-membership.entity.js
 import { auth } from './auth/auth.js';
 import { HealthController } from './operations/health.controller.js';
 import { ProcessingNotificationsModule } from './processing/processing-notifications.module.js';
+import { IntegrationsModule } from './integrations/integrations.module.js';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { ProcessingNotificationsModule } from './processing/processing-notificat
       auth,
       bodyParser: {
         json: {
+          rawBody: true,
           limit: '32kb',
         },
         urlencoded: {
@@ -41,6 +43,7 @@ import { ProcessingNotificationsModule } from './processing/processing-notificat
     }),
     ProcessingNotificationsModule,
     FeedbackModule,
+    IntegrationsModule,
   ],
   controllers: [AppController, HealthController],
   providers: [AppService],
