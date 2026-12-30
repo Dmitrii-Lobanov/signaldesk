@@ -227,5 +227,52 @@ Automated coverage includes the following suites.
 - [Rate limit tests](../apps/api/src/integrations/webhook-rate-limit.service.spec.ts)
 - [Permission tests](../apps/api/src/integrations/integration.permissions.spec.ts)
 
-The external simulator, management interface and deployment
-acceptance rehearsal are tracked separately.
+## Browser management
+
+The Integrations screen is available from the feedback inbox.
+
+Editors can create integrations, copy webhook URLs, rotate
+signing credentials and disable integrations.
+
+Viewers can inspect integration metadata and accepted delivery
+history without access to management controls.
+
+Signing secrets are displayed immediately following successful
+issuance or rotation. Users must acknowledge that they have
+saved the secret before dismissing the dialog normally.
+
+The interface does not intentionally persist signing secrets
+in URLs, local storage or session storage.
+
+Clipboard contents remain under the user's control.
+
+Accepted deliveries link directly to their associated feedback
+records.
+
+## Browser verification
+
+The Playwright integration suite exercises management workflows
+against real authentication, PostgreSQL and signed HTTP requests.
+
+Coverage includes:
+
+- Unauthenticated navigation.
+- Creation validation and cancellation.
+- One-time signing secret presentation.
+- Signed external delivery and duplicate handling.
+- Feedback navigation.
+- Credential rotation and previous-secret rejection.
+- Disabling and delivery retention.
+- Viewer restrictions.
+- Mobile layout and keyboard dismissal.
+
+The suite uses a temporary encryption key and uniquely named
+test integrations. Cleanup targets records created by the run.
+
+Automatic trace, video and screenshot collection is disabled
+for credential management tests.
+
+[Integration browser verification](../apps/web/e2e/integrations.spec.mjs)
+
+The external simulator, authenticated test-event action and
+deployment acceptance rehearsal remain scheduled for Epic 5.5.

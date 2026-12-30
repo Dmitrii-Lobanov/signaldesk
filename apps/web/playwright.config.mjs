@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
 
@@ -12,6 +13,8 @@ if (!process.env.BETTER_AUTH_SECRET) {
 }
 
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
+
+const integrationEncryptionKey = randomBytes(32).toString("base64");
 
 const verifyProcessingProxy = process.env.PROCESSING_SSE_PROXY === "1";
 
@@ -50,6 +53,10 @@ export default defineConfig({
         DATABASE_URL: databaseUrl,
         BETTER_AUTH_URL: "http://localhost:3100",
         PORT: "3101",
+        WEBHOOK_INGESTION_ENABLED: "true",
+        INTEGRATION_ENCRYPTION_KEY_V1: integrationEncryptionKey,
+        WEBHOOK_GLOBAL_REQUESTS_PER_MINUTE: "600",
+        WEBHOOK_INTEGRATION_REQUESTS_PER_MINUTE: "60",
       },
     },
     {
@@ -62,6 +69,7 @@ export default defineConfig({
       env: {
         ...process.env,
         API_BASE_URL: apiBaseUrl,
+        WEBHOOK_PUBLIC_BASE_URL: "http://localhost:3101",
       },
     },
   ],

@@ -390,16 +390,25 @@ Implementation references:
 
 ### Epic 5.4 — Integration management interface
 
-- [ ] Add workspace integration navigation.
-- [ ] List active and disabled integrations.
-- [ ] Create integrations through an authenticated form.
-- [ ] Display the webhook URL and one-time signing secret.
-- [ ] Support credential rotation with confirmation.
-- [ ] Support disabling integrations with confirmation.
-- [ ] Display accepted delivery history.
-- [ ] Link accepted deliveries to feedback details.
-- [ ] Enforce viewer and editor interface permissions.
-- [ ] Verify browser workflows and secret handling.
+- [x] Add workspace integration navigation.
+- [x] List active and disabled integrations.
+- [x] Create integrations through an authenticated form.
+- [x] Display the webhook URL and one-time signing secret.
+- [x] Support credential rotation with confirmation.
+- [x] Support disabling integrations with confirmation.
+- [x] Display accepted delivery history.
+- [x] Link accepted deliveries to feedback details.
+- [x] Enforce viewer and editor interface permissions.
+- [x] Verify browser workflows and secret handling.
+- [x] Verify mobile layout and keyboard dismissal.
+- [x] Verify signed webhook delivery through browser-created credentials.
+
+Implementation references:
+
+- [Integration management UI](../apps/web/src/app/integrations/page.tsx)
+- [Management server actions](../apps/web/src/app/integrations/actions.ts)
+- [Credential management dialogs](../apps/web/src/app/integrations/integration-dialog.tsx)
+- [Browser verification](../apps/web/e2e/integrations.spec.mjs)
 
 ### Epic 5.5 — External simulator and operational acceptance
 
