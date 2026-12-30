@@ -142,6 +142,11 @@ async function createFeedbackFixture(): Promise<FeedbackFixture> {
         );
 
         await database.query(
+          'DELETE FROM webhook_deliveries WHERE workspace_id IN ($1, $2)',
+          [workspaceId, otherWorkspaceId],
+        );
+
+        await database.query(
           'DELETE FROM feedback WHERE workspace_id IN ($1, $2)',
           [workspaceId, otherWorkspaceId],
         );

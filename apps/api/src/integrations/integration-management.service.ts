@@ -308,16 +308,16 @@ export class IntegrationManagementService {
         return this.toSummary(integration);
       }
 
-      const rows = (await manager.query(
+      const [rows] = (await manager.query(
         `UPDATE integrations
-         SET status = 'disabled',
-             disabled_at = clock_timestamp(),
-             updated_at = clock_timestamp()
-         WHERE workspace_id = $1
-           AND id = $2
-         RETURNING ${INTEGRATION_COLUMNS}`,
+   SET status = 'disabled',
+       disabled_at = clock_timestamp(),
+       updated_at = clock_timestamp()
+   WHERE workspace_id = $1
+     AND id = $2
+   RETURNING ${INTEGRATION_COLUMNS}`,
         [workspaceId, integrationId],
-      )) as IntegrationRow[];
+      )) as [IntegrationRow[], number];
 
       const updated = rows[0];
 

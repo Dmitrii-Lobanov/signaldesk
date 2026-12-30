@@ -313,14 +313,14 @@ Evidence:
 ## Epic 5 — Add webhook ingestion and integrations
 
 - [x] Define a source-neutral incoming feedback format.
-- [ ] Add workspace-scoped integration credentials.
-- [ ] Verify signatures and timestamps; validate and limit payloads.
-- [ ] Deduplicate deliveries by integration and source event ID.
-- [ ] Acknowledge receipt only after durable database acceptance.
+- [x] Add workspace-scoped integration credentials.
+- [x] Verify signatures and timestamps; validate and limit payloads.
+- [x] Deduplicate deliveries by integration and source event ID.
+- [x] Acknowledge receipt only after durable database acceptance.
 - [ ] Build a support-system simulator for repeatable demonstrations.
 - [ ] Add an Integrations screen with setup, delivery history,
       and a test-event action.
-- [ ] Define and enforce permissions for integration management.
+- [x] Define and enforce permissions for integration management.
 
 Completion: an external simulator can securely submit feedback, and
 repeated deliveries do not create duplicate feedback records.
@@ -350,16 +350,67 @@ Implementation references:
 
 ### Epic 5.2 — Secure webhook ingestion
 
-- [ ] Implement credential encryption and decryption.
-- [ ] Implement signing secret generation.
-- [ ] Preserve the original HTTP request body for verification.
-- [ ] Verify webhook signatures and timestamps.
-- [ ] Enforce payload size and runtime validation.
-- [ ] Implement integration-scoped idempotency.
-- [ ] Implement conflicting payload detection.
-- [ ] Create feedback, processing jobs and outbox events atomically.
-- [ ] Reject disabled integrations.
-- [ ] Verify successful, duplicate, concurrent and rejected deliveries.
+- [x] Implement credential encryption and decryption.
+- [x] Implement signing secret generation.
+- [x] Preserve the original HTTP request body for verification.
+- [x] Verify webhook signatures and timestamps.
+- [x] Enforce payload size and runtime validation.
+- [x] Implement integration-scoped idempotency.
+- [x] Implement conflicting payload detection.
+- [x] Create feedback, processing jobs and outbox events atomically.
+- [x] Reject disabled integrations and revoked credentials.
+- [x] Verify successful, duplicate, concurrent and rejected deliveries.
+- [x] Implement global and authenticated integration rate limits.
+- [x] Add opt-in deployment configuration.
+- [x] Validate encryption configuration when ingestion is enabled.
+
+### Epic 5.3 — Integration management API
+
+- [x] Implement authenticated integration management endpoints.
+- [x] Enforce workspace membership and role-based permissions.
+- [x] Create integrations and issue encrypted signing credentials.
+- [x] Return plaintext signing secrets only during issuance and rotation.
+- [x] Implement transactional credential rotation.
+- [x] Serialize concurrent credential rotations.
+- [x] Implement idempotent integration disabling.
+- [x] Preserve accepted delivery history after disabling.
+- [x] Implement bounded integration and delivery history pagination.
+- [x] Verify authorization and cross-workspace isolation.
+- [x] Verify credential issuance and rotation rollback.
+- [x] Verify end-to-end webhook delivery through managed credentials.
+- [x] Document the API contract and operational limitations.
+
+Implementation references:
+
+- [Webhook integrations](WEBHOOK_INTEGRATIONS.md)
+- [Management controller](../apps/api/src/integrations/integration-management.controller.ts)
+- [Management service](../apps/api/src/integrations/integration-management.service.ts)
+- [Ingestion verification](../apps/api/test/webhook-ingestion.e2e-spec.ts)
+- [Management verification](../apps/api/test/integration-management.e2e-spec.ts)
+
+### Epic 5.4 — Integration management interface
+
+- [ ] Add workspace integration navigation.
+- [ ] List active and disabled integrations.
+- [ ] Create integrations through an authenticated form.
+- [ ] Display the webhook URL and one-time signing secret.
+- [ ] Support credential rotation with confirmation.
+- [ ] Support disabling integrations with confirmation.
+- [ ] Display accepted delivery history.
+- [ ] Link accepted deliveries to feedback details.
+- [ ] Enforce viewer and editor interface permissions.
+- [ ] Verify browser workflows and secret handling.
+
+### Epic 5.5 — External simulator and operational acceptance
+
+- [ ] Implement a repeatable support-system simulator.
+- [ ] Implement authenticated test-event submission for editors.
+- [ ] Verify external event ingestion and processing.
+- [ ] Verify retries and duplicate delivery behavior.
+- [ ] Verify credential rotation with a simulated sender.
+- [ ] Verify ingestion through the deployment proxy.
+- [ ] Rehearse feature enablement and rollback.
+- [ ] Record operational acceptance evidence.
 
 ## Epic 6 — Add recovery controls and processing screens
 
