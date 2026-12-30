@@ -10,6 +10,8 @@ import {
   UnauthorizedException,
   UnsupportedMediaTypeException,
   type RawBodyRequest,
+  UseFilters,
+  UseGuards,
 } from '@nestjs/common';
 
 import {
@@ -21,18 +23,19 @@ import {
   ApiOperation,
   ApiTags,
   ApiUnauthorizedResponse,
+  ApiTooManyRequestsResponse,
 } from '@nestjs/swagger';
-
 import { AllowAnonymous } from '@thallesp/nestjs-better-auth';
-
 import type { Request, Response } from 'express';
-
 import { WebhookIngestionService } from './webhook-ingestion.service.js';
-
 import type { WebhookAcceptanceResult } from './integration.types.js';
+import { WebhookRateLimitGuard } from './webhook-rate-limit.guard.js';
+import { WebhookRateLimitFilter } from './webhook-rate-limit.filter.js';
 
 @ApiTags('Webhooks')
 @Controller('webhooks/v1')
+@UseGuards(WebhookRateLimitGuard)
+@UseFilters(WebhookRateLimitFilter)
 export class WebhookController {
   constructor(private readonly ingestion: WebhookIngestionService) {}
 
@@ -97,6 +100,10 @@ export class WebhookController {
   })
   @ApiConflictResponse({
     description: 'Event ID reused with a different payload',
+  })
+  @ApiTooManyRequestsResponse({
+    description:
+      'Webhook request limit reached. Retry after the number of seconds specified by Retry-After.',
   })
   async receive(
     @Param('integrationId', new ParseUUIDPipe())

@@ -66,6 +66,12 @@ describe('Webhook ingestion (e2e)', () => {
       randomBytes(32).toString('base64'),
     );
 
+    vi.stubEnv('WEBHOOK_INGESTION_ENABLED', 'true');
+
+    vi.stubEnv('WEBHOOK_GLOBAL_REQUESTS_PER_MINUTE', '600');
+
+    vi.stubEnv('WEBHOOK_INTEGRATION_REQUESTS_PER_MINUTE', '10');
+
     const module = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -280,6 +286,63 @@ describe('Webhook ingestion (e2e)', () => {
       outbox: count,
     });
   }
+
+  it('returns 429 with Retry-After when an integration exceeds its limit', async () => {
+    const body = JSON.stringify(createEvent());
+
+    await sendWebhook(integration, body).expect(201);
+
+    for (let index = 0; index < 9; index += 1) {
+      await sendWebhook(integration, body).expect(200);
+    }
+
+    const response = await sendWebhook(integration, body).expect(429);
+
+    const retryAfter = Number(response.headers['retry-after']);
+
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+
+    expect(response.body).toMatchObject({
+      statusCode: 429,
+      error: 'Too Many Requests',
+    });
+
+    await expectCounts(integration.workspaceId, 1);
+  });
+
+  it('keeps other integrations available during throttling', async () => {
+    const body = JSON.stringify(createEvent());
+
+    await sendWebhook(integration, body).expect(201);
+
+    for (let index = 0; index < 9; index += 1) {
+      await sendWebhook(integration, body).expect(200);
+    }
+
+    await sendWebhook(integration, body).expect(429);
+
+    await sendWebhook(otherIntegration, body).expect(201);
+
+    await expectCounts(integration.workspaceId, 1);
+    await expectCounts(otherIntegration.workspaceId, 1);
+  });
+
+  it('does not consume authenticated integration capacity for invalid signatures', async () => {
+    const body = JSON.stringify(createEvent());
+
+    for (let index = 0; index < 12; index += 1) {
+      await sendWebhook(integration, body, {
+        secret: 'incorrect-signing-secret',
+      }).expect(401);
+    }
+
+    await expectCounts(integration.workspaceId, 0);
+
+    await sendWebhook(integration, body).expect(201);
+
+    await expectCounts(integration.workspaceId, 1);
+  });
 
   it('accepts signed feedback and creates durable processing work', async () => {
     const event = createEvent();

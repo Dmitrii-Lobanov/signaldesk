@@ -3,18 +3,13 @@ import {
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-
 import { DataSource } from 'typeorm';
-
 import { enqueueFeedbackProcessing } from '../processing/enqueue-feedback-processing.js';
-
 import { IntegrationCryptoService } from './integration-crypto.service.js';
-
 import { WebhookSignatureService } from './webhook-signature.service.js';
-
 import { parseWebhookPayload } from './webhook-payload.js';
-
 import type { WebhookAcceptanceResult } from './integration.types.js';
+import { WebhookRateLimitService } from './webhook-rate-limit.service.js';
 
 interface IntegrationCredentialRow {
   workspace_id: string;
@@ -46,6 +41,7 @@ export class WebhookIngestionService {
     private readonly dataSource: DataSource,
     private readonly cryptoService: IntegrationCryptoService,
     private readonly signatureService: WebhookSignatureService,
+    private readonly rateLimit: WebhookRateLimitService,
   ) {}
 
   async accept(request: WebhookRequest): Promise<WebhookAcceptanceResult> {
@@ -100,6 +96,8 @@ export class WebhookIngestionService {
       if (!valid) {
         throw new UnauthorizedException('Invalid webhook credentials');
       }
+
+      this.rateLimit.assertIntegrationCapacity(credential.integration_id);
 
       const event = parseWebhookPayload(request.payload);
 

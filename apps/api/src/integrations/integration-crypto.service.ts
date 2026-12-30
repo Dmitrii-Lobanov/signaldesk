@@ -26,6 +26,10 @@ export class IntegrationCryptoService {
     return randomBytes(32).toString('base64url');
   }
 
+  validateConfiguration(): void {
+    this.getEncryptionKey(CURRENT_KEY_VERSION);
+  }
+
   private getEncryptionKey(version: number): Buffer {
     if (version !== 1) {
       throw new Error('Unsupported integration encryption key version');
